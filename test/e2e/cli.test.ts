@@ -20,7 +20,7 @@ describe('the packaged aas CLI', () => {
     const result = aas('--version', '--json');
     expect(result.status).toBe(0);
     expect(result.stderr).toBe('');
-    expect(JSON.parse(result.stdout)).toEqual({ ok: true, data: { name: 'aas', version: '0.1.0' } });
+    expect(JSON.parse(result.stdout)).toEqual({ ok: true, data: { name: 'aas', version: '0.1.1' } });
   });
 
   it('exits 2 for an unknown command and explains on stderr', () => {

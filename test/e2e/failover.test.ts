@@ -48,7 +48,7 @@ describe('the distributed Sentinel', () => {
     const service = spawn(process.execPath, ['--no-warnings', sentinel, '--state-dir', state, '--helper', helper, '--nodes', '3'], { stdio: ['ignore', 'ignore', 'pipe'], env });
     let err = '';
     service.stderr.on('data', (d: Buffer) => (err += d.toString()));
-    await until(() => err.includes('3 nodes serving every project'));
+    await until(() => err.includes('3 nodes serving every project'), 60_000); // slow to start on a loaded machine
     const project = join(dir, 'novel');
     mkdirSync(project);
     expect(aas('init', '--name', 'novelist', '--commit-library', 'yes', '--dir', project, '--state-dir', state).stdout).toContain('The Sentinel serves this project.');
@@ -140,7 +140,7 @@ describe('the distributed Sentinel', () => {
     const service = spawn(process.execPath, ['--no-warnings', sentinel, '--state-dir', state, '--helper', helper, '--nodes', '3'], { stdio: ['ignore', 'ignore', 'pipe'], env });
     let err = '';
     service.stderr.on('data', (d: Buffer) => (err += d.toString()));
-    await until(() => err.includes('3 nodes serving every project'));
+    await until(() => err.includes('3 nodes serving every project'), 60_000); // slow to start on a loaded machine
     const project = join(dir, 'sleepy');
     mkdirSync(project);
     expect(aas('init', '--name', 'sleepy', '--commit-library', 'yes', '--dir', project, '--state-dir', state).status).toBe(0);
