@@ -1,0 +1,7 @@
+{
+  "laya.onnx": "e7e4590b735613b7c8a240ad10c5488cb343e1a81499ad752929a1d1636db816",
+  "laya.onnx.data": "aee7445d069a398bdf21f384f7f600ec1fc1ca0efa955881ec43de6f5b84f958",
+  "laya_config.json": "198cde23e9ba440111ec431e0dc93eab61eea69f6e9fe532217d1c52093b30d4",
+  "tokenizer/tokenizer.json": "0b3214f8efe1327290428b84e5d344ff3f2442686c1b89fb7b42c13a79ce6779",
+  "tokenizer/tokenizer_config.json": "08d4cf3ac4dca381759441b85b91a6d40e688471dcd33d15d6649eb0a9a854d1"
+}

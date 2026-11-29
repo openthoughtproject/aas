@@ -1,0 +1,13 @@
+[package]
+name = "sandbox-helper"
+version = "0.0.0"
+description = "AAS: the native helper for Landlock and seccomp on Linux (decision log §22, §35)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Each dependency is pinned in Cargo.lock, checked by cargo-deny and reviewed before it lands
+# (docs/security/supply-chain.md, docs/security/dependency-reviews.md).
+[dependencies]
+libc = "=0.2.191"

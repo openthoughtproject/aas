@@ -1,0 +1,586 @@
+#!/bin/sh
+# The AAS installer (implementation plan, Phase 8). It checks everything before it changes anything.
+#   sh install.sh [--prefix <folder>] [--no-laya] [--no-service]
+#     With no files named, everything beside install.sh: the archive for this machine, SHA256SUMS, SHA256SUMS.sig and
+#     the Laya bundle the checksum list names (--no-laya leaves it out), with the Sentinel as a login service
+#     (--no-service leaves that out).
+#   sh install.sh <aas-X.Y.Z-os-arch.tar.gz> <SHA256SUMS> <SHA256SUMS.sig> [--laya <bundle.tar>] [--prefix <folder>] [--service]
+#   sh install.sh <SHA256SUMS> <SHA256SUMS.sig> --laya <aas-laya-NAME.tar>
+#   sh install.sh --uninstall [--prefix <folder>]
+# --laya also installs the offline Laya bundle, checked the same way, into the machine-wide models folder.
+# --service runs the Sentinel as a login service for this user (launchd on macOS, systemd on Linux), restarted
+# on every install; --uninstall stops and removes it.
+# 1. The checksum list must be signed by the release key written into this file when it was built: a passkey
+#    (WebAuthn ES256, checked with openssl) for a release, or an SSH key (ssh-keygen -Y verify, namespace
+#    aas-release) for a development build. Nothing in the environment can change that key.
+# 2. The archive must match its line in that list, so an altered or incomplete download is refused.
+# 3. It must be for this machine, and not older than the version installed.
+# 4. It may hold only plain files and folders, all inside it.
+# 5. It is unpacked beside the installed version, then `current` is pointed at it.
+# A signed but older release replayed onto a machine with nothing installed cannot be told apart here;
+# the downgrade check covers machines that have AAS.
+set -eu
+umask 022
+ANCHOR='@ANCHOR@'
+PREFIX="${HOME}/.local/aas"
+
+fail() { printf 'aas install: %s\n' "$1" >&2; exit 1; }
+
+# Replaces a launchd job: stops the old one, waits until launchd has let it go (bootout returns before the job has
+# exited, and a running Sentinel may take up to its ExitTimeOut to stop), then starts the new one. Starting it at once
+# fails with "Bootstrap failed: 5: Input/output error" (seen on the first reinstall).
+relaunch() { # <domain> <label> <plist>
+  launchctl bootout "$1/$2" >/dev/null 2>&1 || true
+  n=0
+  while launchctl print "$1/$2" >/dev/null 2>&1 && [ "$n" -lt 70 ]; do sleep 0.5; n=$((n + 1)); done
+  n=0
+  until launchctl bootstrap "$1" "$3" 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -lt 5 ] || return 1
+    sleep 1
+  done
+}
+case $(uname -s) in Darwin) OS=darwin ;; Linux) OS=linux ;; *) OS=unsupported ;; esac
+case $(uname -m) in arm64 | aarch64) ARCH=arm64 ;; x86_64 | amd64) ARCH=x64 ;; *) ARCH=unsupported ;; esac
+LABEL='org.openthoughtproject.aas.sentinel'
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+UNIT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/aas-sentinel.service"
+
+# Stops and removes the login service, if there is one.
+service_remove() {
+  if [ -f "$PLIST" ] && service_ours "$PLIST"; then
+    launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+    rm -f "$PLIST"
+  fi
+  if [ -f "$UNIT" ] && service_ours "$UNIT"; then
+    systemctl --user disable --now aas-sentinel.service >/dev/null 2>&1 || true
+    rm -f "$UNIT"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+}
+
+# Writes the login service for the installed version and (re)starts it.
+service_install() {
+  case $OS in
+    darwin)
+      mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+      cat > "$PLIST.new" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array><string>$PREFIX/current/bin/aas-sentinel</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>Umask</key><integer>63</integer>
+  <key>ExitTimeOut</key><integer>30</integer>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/aas-sentinel.log</string>
+</dict>
+</plist>
+PLIST
+      mv -f "$PLIST.new" "$PLIST"
+      relaunch "gui/$(id -u)" "$LABEL" "$PLIST" || fail 'launchd would not start the Sentinel'
+      ;;
+    linux)
+      mkdir -p "$(dirname "$UNIT")"
+      cat > "$UNIT.new" <<UNIT
+[Unit]
+Description=AAS Sentinel, serving every AAS project of this user
+
+[Service]
+ExecStart=$PREFIX/current/bin/aas-sentinel
+Restart=on-failure
+RestartSec=5
+# The Sentinel stops its own attempts on SIGTERM; anything left is killed when the timeout ends.
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target
+UNIT
+      mv -f "$UNIT.new" "$UNIT"
+      { systemctl --user daemon-reload && systemctl --user enable aas-sentinel.service && systemctl --user restart aas-sentinel.service; } >/dev/null 2>&1 \
+        || fail 'systemd would not start the Sentinel'
+      ;;
+  esac
+}
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+# Checks every file under the current folder against MANIFEST, and that nothing else is there.
+check_manifest() {
+  [ -f MANIFEST ] || return 1
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum -c --status --strict MANIFEST || return 1; else shasum -a 256 -c --status --strict MANIFEST || return 1; fi
+  [ "$(find . -type f ! -name MANIFEST | sed 's#^\./##' | LC_ALL=C sort)" = "$(cut -c67- MANIFEST | LC_ALL=C sort)" ]
+}
+# True if the service file runs AAS from this install folder.
+service_ours() { grep -qF "$PREFIX/current/bin/aas-sentinel" "$1"; }
+# Standard mode (docs/standard-mode-design.md), Linux: run as root through sudo, for the human who ran it.
+STD_GROUP='aas'
+STD_USER='_aas'
+STD_UNIT='/etc/systemd/system/aas-sentinel.service'
+STD_AGENT_UNIT='/etc/systemd/user/aas-agent-host.service'
+
+standard_check() {
+  [ "$(id -u)" = 0 ] || fail '--standard needs root: run it with sudo'
+  HUMAN=${SUDO_USER:-}
+  [ -n "$HUMAN" ] && [ "$HUMAN" != root ] || fail '--standard is for the person who ran sudo; run it with sudo from your own account'
+  case $OS in
+    linux) command -v systemctl >/dev/null 2>&1 || fail '--standard needs systemd' ;;
+    darwin) ;;
+    *) fail '--standard is for macOS and Linux' ;;
+  esac
+}
+
+# macOS: the same split with the system's own tools (dscl, launchd), under /Library/Application Support/AAS.
+MAC_BASE='/Library/Application Support/AAS'
+MAC_DAEMON='/Library/LaunchDaemons/org.openthoughtproject.aas.sentinel.plist'
+MAC_AGENT='/Library/LaunchAgents/org.openthoughtproject.aas.agent-host.plist'
+
+# The first id from 300 to 499 that no account or group (as `kind`) uses.
+free_id() {
+  used=$(dscl . -list "/$1" "$2" | awk '{ print $2 }')
+  n=300
+  while printf '%s\n' "$used" | grep -qx "$n"; do n=$((n + 1)); done
+  [ "$n" -lt 500 ] || fail "no free id below 500 for a hidden $1 entry"
+  printf '%s' "$n"
+}
+
+mac_standard_install() {
+  if ! dscl . -read "/Groups/$STD_GROUP" >/dev/null 2>&1; then
+    gid=$(free_id Groups PrimaryGroupID)
+    dscl . -create "/Groups/$STD_GROUP" PrimaryGroupID "$gid"
+  fi
+  if ! dscl . -read "/Groups/$STD_USER" >/dev/null 2>&1; then
+    dscl . -create "/Groups/$STD_USER" PrimaryGroupID "$(free_id Groups PrimaryGroupID)"
+  fi
+  if ! dscl . -read "/Users/$STD_USER" >/dev/null 2>&1; then
+    uid=$(free_id Users UniqueID)
+    dscl . -create "/Users/$STD_USER"
+    dscl . -create "/Users/$STD_USER" UniqueID "$uid"
+    dscl . -create "/Users/$STD_USER" PrimaryGroupID "$(dscl . -read "/Groups/$STD_USER" PrimaryGroupID | awk '{ print $2 }')"
+    dscl . -create "/Users/$STD_USER" UserShell /usr/bin/false
+    dscl . -create "/Users/$STD_USER" NFSHomeDirectory /var/empty
+    dscl . -create "/Users/$STD_USER" IsHidden 1
+    dscl . -create "/Users/$STD_USER" RealName 'AAS Sentinel'
+  fi
+  dseditgroup -o edit -a "$HUMAN" -t user "$STD_GROUP"
+  # The Sentinel's account too, so its sockets can be given to the group.
+  dseditgroup -o edit -a "$STD_USER" -t user "$STD_GROUP"
+  GID=$(dscl . -read "/Groups/$STD_GROUP" PrimaryGroupID | awk '{ print $2 }')
+  install -d -o root -g wheel -m 0755 "$MAC_BASE"
+  install -d -o "$STD_USER" -g "$STD_USER" -m 0700 "$MAC_BASE/state"
+  install -d -o "$STD_USER" -g "$STD_GROUP" -m 0750 "$MAC_BASE/run"
+  printf 'aas-mode/1 standard uid=%s gid=%s\n' "$(id -u "$STD_USER")" "$GID" > "$MAC_BASE/mode.new"
+  chmod 0644 "$MAC_BASE/mode.new"
+  mv -f "$MAC_BASE/mode.new" "$MAC_BASE/mode"
+  cat > "$MAC_DAEMON.new" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.openthoughtproject.aas.sentinel</string>
+  <key>ProgramArguments</key><array><string>$PREFIX/current/bin/aas-sentinel</string></array>
+  <key>UserName</key><string>$STD_USER</string>
+  <key>GroupName</key><string>$STD_USER</string>
+  <key>InitGroups</key><true/>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>Umask</key><integer>63</integer>
+  <key>ExitTimeOut</key><integer>30</integer>
+  <key>StandardErrorPath</key><string>$MAC_BASE/state/sentinel.log</string>
+</dict>
+</plist>
+PLIST
+  mv -f "$MAC_DAEMON.new" "$MAC_DAEMON"
+  cat > "$MAC_AGENT.new" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.openthoughtproject.aas.agent-host</string>
+  <key>ProgramArguments</key><array><string>$PREFIX/current/bin/aas-agent-host</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>Umask</key><integer>63</integer>
+</dict>
+</plist>
+PLIST
+  mv -f "$MAC_AGENT.new" "$MAC_AGENT"
+  chown root:wheel "$MAC_DAEMON" "$MAC_AGENT"
+  chmod 0644 "$MAC_DAEMON" "$MAC_AGENT"
+  relaunch system org.openthoughtproject.aas.sentinel "$MAC_DAEMON" || fail 'launchd would not start the Sentinel'
+  printf 'aas: Standard mode is set up. The Sentinel runs as %s; log out and in again so your account joins the %s group and the agent host starts.\n' "$STD_USER" "$STD_GROUP"
+}
+
+mac_standard_remove() {
+  launchctl bootout system/org.openthoughtproject.aas.sentinel >/dev/null 2>&1 || true
+  rm -f "$MAC_DAEMON" "$MAC_AGENT" "$MAC_BASE/mode"
+}
+
+standard_install() {
+  if [ "$OS" = darwin ]; then mac_standard_install; return; fi
+  getent group "$STD_GROUP" >/dev/null 2>&1 || groupadd --system "$STD_GROUP"
+  getent passwd "$STD_USER" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$STD_USER"
+  usermod -aG "$STD_GROUP" "$HUMAN"
+  install -d -o "$STD_USER" -g "$STD_USER" -m 0700 /var/lib/aas
+  install -d -o root -g root -m 0755 /etc/aas
+  printf 'aas-mode/1 standard uid=%s gid=%s\n' "$(id -u "$STD_USER")" "$(getent group "$STD_GROUP" | cut -d: -f3)" > /etc/aas/mode.new
+  chmod 0644 /etc/aas/mode.new
+  mv -f /etc/aas/mode.new /etc/aas/mode
+  cat > "$STD_UNIT.new" <<UNIT
+[Unit]
+Description=AAS Sentinel (Standard mode), serving every AAS project on this machine
+
+[Service]
+User=$STD_USER
+Group=$STD_USER
+SupplementaryGroups=$STD_GROUP
+ExecStart=$PREFIX/current/bin/aas-sentinel
+RuntimeDirectory=aas
+RuntimeDirectoryMode=0750
+StateDirectory=aas
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  mv -f "$STD_UNIT.new" "$STD_UNIT"
+  install -d -m 0755 "$(dirname "$STD_AGENT_UNIT")"
+  cat > "$STD_AGENT_UNIT.new" <<UNIT
+[Unit]
+Description=AAS agent host: starts sandboxed agents in your account when the Sentinel asks
+
+[Service]
+ExecStart=$PREFIX/current/bin/aas-agent-host
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target
+UNIT
+  mv -f "$STD_AGENT_UNIT.new" "$STD_AGENT_UNIT"
+  systemctl daemon-reload
+  systemctl enable --now aas-sentinel.service >/dev/null 2>&1 || fail 'systemd would not start the Sentinel'
+  systemctl --global enable aas-agent-host.service >/dev/null 2>&1 || fail 'systemd would not enable the agent host'
+  printf 'aas: Standard mode is set up. The Sentinel runs as %s; log out and in again so your account joins the %s group and the agent host starts.\n' "$STD_USER" "$STD_GROUP"
+}
+
+standard_remove() {
+  if [ "$OS" = darwin ]; then mac_standard_remove; return; fi
+  systemctl disable --now aas-sentinel.service >/dev/null 2>&1 || true
+  systemctl --global disable aas-agent-host.service >/dev/null 2>&1 || true
+  rm -f "$STD_UNIT" "$STD_AGENT_UNIT" /etc/aas/mode
+  rmdir /etc/aas 2>/dev/null || true
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# A version as a number that sorts: 1.2.3 becomes 001002003.
+# The aas command, linked into a folder that is usually on the PATH: ~/.local/bin for you, /usr/local/bin in
+# Standard mode. A file there that is not this install's link is left alone.
+command_dir() { if [ "$STANDARD" = 1 ]; then printf '/usr/local/bin'; else printf '%s/.local/bin' "$HOME"; fi; }
+link_command() {
+  BIN=$(command_dir)
+  mkdir -p "$BIN"
+  if [ -e "$BIN/aas" ] && [ "$(readlink "$BIN/aas" 2>/dev/null)" != "$PREFIX/current/bin/aas" ]; then
+    printf 'aas: %s/aas already exists and is not this install'"'"'s, so it was left alone. Run AAS as %s/current/bin/aas.\n' "$BIN" "$PREFIX"
+    return 0
+  fi
+  ln -sfn "$PREFIX/current/bin/aas" "$BIN/aas"
+  case ":$PATH:" in
+    *":$BIN:"*) printf 'aas: the aas command is ready.\n' ;;
+    *) printf 'aas: the aas command is in %s, which is not on your PATH. Add it (and to your shell profile, such as ~/.zshrc):\n  export PATH="%s:$PATH"\n' "$BIN" "$BIN" ;;
+  esac
+}
+unlink_command() {
+  BIN=$(command_dir)
+  if [ "$(readlink "$BIN/aas" 2>/dev/null)" = "$PREFIX/current/bin/aas" ]; then rm -f "$BIN/aas"; fi
+}
+
+order() { printf '%s\n' "$1" | awk -F. '{ printf "%03d%03d%03d", $1, $2, $3 }'; }
+
+USAGE='usage: install.sh (everything beside it), or install.sh [<archive.tar.gz>] <SHA256SUMS> <SHA256SUMS.sig> [--laya <bundle.tar>] [--prefix <folder>] [--service] [--no-laya]'
+UNINSTALL=0 SERVICE=0 STANDARD=0 PREFIX_GIVEN=0 N=0 P1='' P2='' P3='' LAYA='' NO_LAYA=0 NO_SERVICE=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --prefix) [ $# -ge 2 ] || fail '--prefix needs a folder'; PREFIX=$2; PREFIX_GIVEN=1; shift 2; continue ;;
+    --laya) [ $# -ge 2 ] || fail '--laya needs a bundle'; LAYA=$2; shift 2; continue ;;
+    --uninstall) UNINSTALL=1 ;;
+    --no-laya) NO_LAYA=1 ;;
+    --no-service) NO_SERVICE=1 ;;
+    --service) SERVICE=1 ;;
+    --standard) STANDARD=1 ;;
+    -*) fail "unknown option $1" ;;
+    *) N=$((N + 1)); case $N in 1) P1=$1 ;; 2) P2=$1 ;; 3) P3=$1 ;; *) fail 'too many arguments' ;; esac ;;
+  esac
+  shift
+done
+# One command, everything: with no files named (and not uninstalling), the Sentinel runs as a login service too.
+if [ "$N" = 0 ] && [ "$UNINSTALL" = 0 ] && [ "$STANDARD" = 0 ] && [ "$NO_SERVICE" = 0 ]; then SERVICE=1; fi
+# Standard mode: root, for the person who ran sudo; the programs in a root-owned folder neither account can change.
+if [ "$STANDARD" = 1 ]; then
+  # Its root daemon and unit name the install folder as it is (ASVS V1.2.1).
+  case $PREFIX in *[!A-Za-z0-9._/@+-]*) fail '--standard needs the install folder to be a plain path (letters, digits and . _ / @ + -)' ;; esac
+  standard_check
+  [ "$SERVICE" = 0 ] || fail '--standard runs the Sentinel as a system service; leave out --service'
+  if [ "$PREFIX_GIVEN" = 0 ]; then
+    if [ "$OS" = darwin ]; then PREFIX="$MAC_BASE/app"; else PREFIX=/opt/aas; fi
+  fi
+fi
+case $PREFIX in /*) ;; *) fail "the install folder must be an absolute path, not $PREFIX" ;; esac
+# The service files name these paths as they are, so they must be plain.
+if [ "$SERVICE" = 1 ]; then
+  case $PREFIX$HOME in *[!A-Za-z0-9._/@+-]*) fail '--service needs the install folder and home folder to be plain paths (letters, digits and . _ / @ + -)' ;; esac
+  # One login service per user: one that runs AAS from another folder is that install's to change.
+  for f in "$PLIST" "$UNIT"; do
+    if [ -f "$f" ] && ! service_ours "$f"; then fail "the login service runs AAS from another folder ($f); uninstall it there first"; fi
+  done
+fi
+
+if [ "$UNINSTALL" = 1 ]; then
+  [ -f "$PREFIX/INSTALLED" ] || fail "AAS is not installed in $PREFIX"
+  # Only what the installer made. The state folder, the models folder and each project's .aas folder hold keys,
+  # the audit log, approvals and the Laya bundle: they are the human's to keep or remove.
+  if [ "$STANDARD" = 1 ]; then standard_remove; else service_remove; fi
+  unlink_command
+  rm -rf "$PREFIX/versions" "$PREFIX/current" "$PREFIX/INSTALLED"
+  rmdir "$PREFIX" 2>/dev/null || true
+  printf 'aas: removed from %s. The state folder, the models folder and projects'"'"' .aas folders were left as they are.\n' "$PREFIX"
+  exit 0
+fi
+
+# A release archive, or only the Laya bundle (--laya with the checksum list and its signature); or, with no files
+# named, everything the release holds beside this installer, so one command installs it all.
+case $N in
+  0)
+    # Beside this installer only when it is a file: piped into sh (`curl … | sh`), $0 is the shell, and a checksum
+    # list that happens to be in the current folder must never stand in for the release.
+    HERE=''
+    if [ -f "$0" ]; then HERE=$(cd "$(dirname "$0")" && pwd); fi
+    # Nothing beside it (run as `curl … | sh`, say): the release's files are downloaded first. What is downloaded is
+    # trusted no more than a local file: the checksum list must carry the release key's signature written into this
+    # installer, and every file must match it.
+    if [ -z "$HERE" ] || [ ! -f "$HERE/SHA256SUMS" ]; then
+      BASE=${AAS_RELEASE_URL:-@RELEASE_URL@}
+      DL=$(mktemp -d)
+      fetch() { # <file> [progress]
+        if command -v curl >/dev/null 2>&1; then
+          if [ -n "${2:-}" ]; then curl -fL --proto '=https,file' --tlsv1.2 --progress-bar -o "$DL/$1" "$BASE/$1"; else curl -fsL --proto '=https,file' --tlsv1.2 -o "$DL/$1" "$BASE/$1"; fi
+        elif command -v wget >/dev/null 2>&1; then wget -q -O "$DL/$1" "$BASE/$1"
+        else fail 'downloading the release needs curl or wget'; fi || fail "could not download $1 from $BASE"
+      }
+      printf 'aas install: downloading the release from %s\n' "$BASE"
+      fetch SHA256SUMS
+      fetch SHA256SUMS.sig
+      HERE=$DL
+    fi
+    SUMS="$HERE/SHA256SUMS" SIG="$HERE/SHA256SUMS.sig"
+    [ -f "$SUMS" ] || fail "$USAGE"
+    NAMED=$(awk '{ print $2 }' "$SUMS" | grep -Ex "aas-[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}-$OS-$ARCH\\.tar\\.gz" | head -n 1 || true)
+    [ -n "$NAMED" ] || fail "this release has no archive for this machine ($OS-$ARCH)"
+    if [ -n "${DL:-}" ]; then fetch "$NAMED" progress; fi
+    ARCHIVE="$HERE/$NAMED"
+    BUNDLE_NAMED=$(awk '{ print $2 }' "$SUMS" | grep -Ex 'aas-laya-[a-z0-9]{1,32}\.tar' | head -n 1 || true)
+    if [ -z "$LAYA" ] && [ "$NO_LAYA" = 0 ] && [ -n "$BUNDLE_NAMED" ]; then
+      if [ -n "${DL:-}" ]; then printf 'aas install: downloading Laya (1.7 GB)\n'; fetch "$BUNDLE_NAMED" progress; fi
+      [ -f "$HERE/$BUNDLE_NAMED" ] || fail "the checksum list names $BUNDLE_NAMED, but it is not beside install.sh: download it too, or leave it out with --no-laya"
+      LAYA="$HERE/$BUNDLE_NAMED"
+    fi
+    ;;
+  3) ARCHIVE=$P1 SUMS=$P2 SIG=$P3 ;;
+  2) [ -n "$LAYA" ] || fail "$USAGE"; ARCHIVE='' SUMS=$P1 SIG=$P2 ;;
+  *) fail "$USAGE" ;;
+esac
+for f in "$SUMS" "$SIG"; do [ -f "$f" ] || fail "no such file: $f"; done
+[ -z "$ARCHIVE" ] || [ -f "$ARCHIVE" ] || fail "no such file: $ARCHIVE"
+[ -z "$LAYA" ] || [ -f "$LAYA" ] || fail "no such file: $LAYA"
+case $ANCHOR in
+  webauthn-es256\ *) command -v openssl >/dev/null 2>&1 || fail 'checking the signature needs openssl' ;;
+  *) command -v ssh-keygen >/dev/null 2>&1 || fail 'checking the signature needs ssh-keygen (OpenSSH 8.1 or later)' ;;
+esac
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK" ${DL:+"$DL"}' EXIT
+# Everything is copied into this private folder first, and only the copies are checked and used: a file swapped in
+# the download folder after its check would otherwise be the one unpacked. (The Laya bundle is 1.7 GB: point
+# TMPDIR at a roomy disk if /tmp is small.)
+cp "$SUMS" "$WORK/SHA256SUMS"
+cp "$SIG" "$WORK/SHA256SUMS.sig"
+SUMS="$WORK/SHA256SUMS" SIG="$WORK/SHA256SUMS.sig"
+if [ -n "$ARCHIVE" ]; then mkdir "$WORK/a"; cp "$ARCHIVE" "$WORK/a/"; ARCHIVE="$WORK/a/$(basename "$ARCHIVE")"; fi
+if [ -n "$LAYA" ]; then mkdir "$WORK/l"; cp "$LAYA" "$WORK/l/"; LAYA="$WORK/l/$(basename "$LAYA")"; fi
+b64d() { openssl base64 -d -A; }
+# A release is signed with the founder's passkey: a WebAuthn assertion whose challenge is the SHA-256 of the
+# checksum list, made on the signing page at ORIGIN for RPID, with the user present and verified, and signed by the
+# key written into this installer. Every part is checked here, byte for byte.
+verify_passkey() {
+  set -- $ANCHOR
+  KEY=$2 RPID=$3 ORIGIN=$4
+  field() { awk -v k="$1" '$1 == k { print $2 }' "$SIG"; }
+  [ "$(head -n 1 "$SIG")" = 'aas-passkey-signature 1' ] || return 1
+  field authenticatorData | b64d > "$WORK/authdata" || return 1
+  field clientDataJSON | b64d > "$WORK/clientdata" || return 1
+  field signature | b64d > "$WORK/sig.der" || return 1
+  CHALLENGE=$(openssl dgst -sha256 -binary "$SUMS" | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+  PREFIX_WANT="{\"type\":\"webauthn.get\",\"challenge\":\"$CHALLENGE\",\"origin\":\"$ORIGIN\""
+  CLIENT=$(cat "$WORK/clientdata")
+  case $CLIENT in "$PREFIX_WANT}" | "$PREFIX_WANT,"*) ;; *) return 1 ;; esac
+  case $CLIENT in *'"crossOrigin":true'*) return 1 ;; esac
+  [ "$(head -c 32 "$WORK/authdata" | od -An -tx1 | tr -d ' \n')" = "$(printf '%s' "$RPID" | openssl dgst -sha256 -binary | od -An -tx1 | tr -d ' \n')" ] || return 1
+  FLAGS=$(dd if="$WORK/authdata" bs=1 skip=32 count=1 2>/dev/null | od -An -tu1 | tr -d ' ')
+  [ -n "$FLAGS" ] && [ $((FLAGS & 5)) -eq 5 ] || return 1
+  { printf -- '-----BEGIN PUBLIC KEY-----\n'; printf '%s\n' "$KEY" | fold -w 64; printf -- '-----END PUBLIC KEY-----\n'; } > "$WORK/release.pem"
+  { cat "$WORK/authdata"; openssl dgst -sha256 -binary "$WORK/clientdata"; } > "$WORK/signed"
+  openssl dgst -sha256 -verify "$WORK/release.pem" -signature "$WORK/sig.der" "$WORK/signed" >/dev/null 2>&1
+}
+case $ANCHOR in
+  webauthn-es256\ *)
+    verify_passkey || fail 'the checksum list is not signed by the AAS release key'
+    # The key this installer trusts, to compare with the one AAS publishes.
+    printf 'aas install: signed by the AAS release passkey %s\n' "$(openssl pkey -pubin -in "$WORK/release.pem" -outform DER 2>/dev/null | openssl dgst -sha256 -hex | awk '{ print $NF }')"
+    ;;
+  *)
+    printf 'aas-release %s\n' "$ANCHOR" > "$WORK/allowed_signers"
+    ssh-keygen -Y verify -f "$WORK/allowed_signers" -I aas-release -n aas-release -s "$SIG" < "$SUMS" >/dev/null 2>&1 \
+      || fail 'the checksum list is not signed by the AAS release key'
+    # The key this installer trusts, to compare with the one AAS publishes.
+    printf '%s aas-release\n' "$ANCHOR" > "$WORK/anchor.pub"
+    printf 'aas install: signed by the AAS release key %s\n' "$(ssh-keygen -l -f "$WORK/anchor.pub" | awk '{ print $2 }')"
+    ;;
+esac
+
+# The file must be the one the signed list names, byte for byte.
+signed() {
+  want=$(awk -v n="$(basename "$1")" '$2 == n { print $1 }' "$SUMS")
+  [ -n "$want" ] || fail "$(basename "$1") is not in the signed checksum list"
+  [ "$(sha256 "$1")" = "$want" ] || fail "$(basename "$1") does not match its signed checksum: it was altered or did not download completely"
+}
+
+# Plain files and folders only, all inside the archive, and holding `must`. GNU tar lists some unreadable archives as
+# empty, so one without `must` counts as unreadable too.
+plain() {
+  tar -t"$2"f "$1" > "$WORK/names" 2>/dev/null && grep -qx "$3" "$WORK/names" || fail "$(basename "$1") cannot be read as $4"
+  if grep -Eq '^/|(^|/)\.\.(/|$)' "$WORK/names"; then fail "$(basename "$1") names a path outside itself"; fi
+  if tar -tv"$2"f "$1" | cut -c1 | grep -qv '^[-d]$'; then fail "$(basename "$1") holds something other than plain files and folders"; fi
+}
+
+install_archive() {
+  NAME=$(basename "$ARCHIVE")
+  VERSION=$(printf '%s\n' "$NAME" | sed -n -E 's/^aas-([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})-[a-z]+-[a-z0-9]+\.tar\.gz$/\1/p')
+  [ -n "$VERSION" ] || fail "$NAME is not named like an AAS release"
+  signed "$ARCHIVE"
+  case $NAME in "aas-$VERSION-$OS-$ARCH.tar.gz") ;; *) fail "$NAME is not for this machine ($OS-$ARCH)" ;; esac
+  HAVE=''
+  if [ -f "$PREFIX/INSTALLED" ]; then
+    HAVE=$(cat "$PREFIX/INSTALLED")
+    printf '%s\n' "$HAVE" | grep -Eqx '[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}' || fail "$PREFIX/INSTALLED does not name a version; install into a new folder"
+    [ "$(order "$VERSION")" -ge "$(order "$HAVE")" ] || fail "refusing to go back from $HAVE to $VERSION"
+  fi
+  plain "$ARCHIVE" z VERSION 'an AAS release'
+
+  mkdir -p "$PREFIX/versions"
+  rm -rf "$PREFIX/versions"/.stage-*
+  STAGE=$(mktemp -d "$PREFIX/versions/.stage-XXXXXX")
+  tar -xzf "$ARCHIVE" -C "$STAGE" --no-same-owner
+  [ "$(cat "$STAGE/VERSION" 2>/dev/null)" = "$VERSION" ] || { rm -rf "$STAGE"; fail "$NAME does not hold version $VERSION"; }
+  (cd "$STAGE" && check_manifest) || { rm -rf "$STAGE"; fail "$NAME does not match its own MANIFEST"; }
+  chmod 755 "$STAGE"
+
+  DEST="$PREFIX/versions/$VERSION"
+  if [ -d "$DEST" ]; then mv "$DEST" "$STAGE.old"; fi
+  mv "$STAGE" "$DEST"
+  rm -rf "$STAGE.old"
+  ln -sfn "versions/$VERSION" "$PREFIX/current"
+  printf '%s\n' "$VERSION" > "$PREFIX/INSTALLED.new"
+  mv -f "$PREFIX/INSTALLED.new" "$PREFIX/INSTALLED"
+  # Keep this version and the one it replaced, so going back by hand stays possible.
+  for d in "$PREFIX/versions"/*; do
+    [ -d "$d" ] || continue
+    v=$(basename "$d")
+    [ "$v" = "$VERSION" ] || [ "$v" = "$HAVE" ] || rm -rf "$d"
+  done
+  printf 'aas %s installed in %s.\n' "$VERSION" "$PREFIX"
+  link_command
+}
+
+# The Laya bundle goes to the machine-wide models folder the Sentinel looks in (decision log §62 ruling 7): yours, and
+# writable by no one else, as the Sentinel requires. It checks every file against its pinned hashes when it opens it.
+install_laya() {
+  B=$(basename "$LAYA")
+  BUNDLE=$(printf '%s\n' "$B" | sed -n -E 's/^aas-laya-([a-z0-9]+)\.tar$/\1/p')
+  [ -n "$BUNDLE" ] || fail "$B is not named like a Laya bundle"
+  signed "$LAYA"
+  plain "$LAYA" '' laya.onnx 'a Laya bundle'
+  # In Standard mode the Sentinel runs in its own account, which must own its models (Phase 11): the system folder.
+  if [ "$STANDARD" = 1 ]; then
+    case $OS in darwin) MODELS="$MAC_BASE/models" ;; *) MODELS='/var/lib/aas/models' ;; esac
+    install -d -o "$STD_USER" -m 0755 "$MODELS"
+  else
+    case $OS in darwin) MODELS="$HOME/Library/Application Support/aas/models" ;; *) MODELS="${XDG_DATA_HOME:-$HOME/.local/share}/aas/models" ;; esac
+    mkdir -p "$MODELS"
+    chmod 755 "$MODELS"
+  fi
+  rm -rf "$MODELS"/.stage-*
+  STAGE=$(mktemp -d "$MODELS/.stage-XXXXXX")
+  tar -xf "$LAYA" -C "$STAGE" --no-same-owner
+  chmod -R go-w "$STAGE"
+  chmod 755 "$STAGE"
+  if [ -d "$MODELS/$BUNDLE" ]; then mv "$MODELS/$BUNDLE" "$STAGE.old"; fi
+  if [ "$STANDARD" = 1 ]; then chown -R "$STD_USER" "$STAGE"; fi
+  mv "$STAGE" "$MODELS/$BUNDLE"
+  rm -rf "$STAGE.old"
+  printf 'aas: the Laya bundle %s is in %s.\n' "$BUNDLE" "$MODELS/$BUNDLE"
+}
+
+if [ -n "$ARCHIVE" ]; then install_archive; fi
+# In Standard mode the Sentinel's account and folders come first, so its models go where it owns them.
+if [ -n "$LAYA" ] && [ "$STANDARD" = 0 ]; then install_laya; fi
+if [ "$STANDARD" = 1 ]; then
+  standard_install
+  if [ -n "$LAYA" ]; then
+    install_laya
+    # The Sentinel opens Laya when it starts: started again now that its models are in place.
+    case $OS in
+      darwin) launchctl kickstart -k system/org.openthoughtproject.aas.sentinel >/dev/null 2>&1 || true ;;
+      *) systemctl restart aas-sentinel.service >/dev/null 2>&1 || true ;;
+    esac
+  fi
+elif [ "$SERVICE" = 1 ]; then
+  service_install
+  printf 'aas: the Sentinel runs as a login service for you, started now and at every login.\n'
+  # macOS announces a new background item with a notice that names only the program.
+  [ "$OS" != darwin ] || printf 'aas: macOS may say "aas-sentinel" can run in the background: that is this service. It is listed in System Settings, Login Items.\n'
+elif [ -n "$LAYA" ] && { [ -f "$PLIST" ] || [ -f "$UNIT" ]; }; then
+  # A running Sentinel opens Laya when it starts.
+  if [ -f "$PLIST" ]; then launchctl kickstart -k "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true; fi
+  if [ -f "$UNIT" ]; then systemctl --user restart aas-sentinel.service >/dev/null 2>&1 || true; fi
+  printf 'aas: the Sentinel was restarted to open it.\n'
+fi

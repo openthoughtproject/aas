@@ -1,0 +1,18 @@
+export type { Service, ServiceOptions } from './service.js';
+export { completeApproved, custodyFor, rotateKeys, startService } from './service.js';
+export { completeGrants, requestGrant } from './grant.js';
+export type { MachineService, Proc } from './main.js';
+export { announce, desktopNotice, reportToService, runProgram, runService, runSentinel } from './main.js';
+export type { Machine, MachineOptions } from './nodes.js';
+export { cores, nodeCount, startMachine } from './nodes.js';
+export type { Host, HostOptions } from './host.js';
+export { claimSocket, startHost } from './host.js';
+export type { Isolation, ModeCheck } from './mode.js';
+export { MODE_LINE, detectIsolation, modeFileFor, modeGroup } from './mode.js';
+export type { AgentHost, AgentHostOptions } from './agent-host.js';
+export { agentHostOptions, startAgentHost } from './agent-host.js';
+export type { Ready, SupervisedOptions } from './supervised.js';
+export { Supervised } from './supervised.js';
+export type { AgentSetup, WorkOptions } from './work.js';
+export { ADAPTERS, Work, readAgentSetup, writeAgentSetup } from './work.js';
+export { requestStart } from './start.js';

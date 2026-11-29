@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "noEmit": true, "allowImportingTsExtensions": true, "rootDir": ".", "paths": { "@aas/core": ["./packages/core/src/index.ts"], "@aas/store": ["./packages/store/src/index.ts"], "@aas/sandbox": ["./packages/sandbox/src/index.ts"], "@aas/sentinel": ["./packages/sentinel/src/index.ts"], "@aas/harness": ["./packages/harness/src/index.ts"], "@aas/decisions": ["./packages/decisions/src/index.ts"], "@aas/library": ["./packages/library/src/index.ts"], "@aas/service": ["./packages/service/src/index.ts"], "@huggingface/tokenizers": ["./packages/decisions/types/tokenizers.d.ts"] } },
+  "include": ["packages/*/src/**/*.ts", "packages/*/test/**/*.ts", "test/**/*.ts", "scripts/**/*.d.mts", "vitest.config.ts"]
+}

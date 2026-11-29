@@ -1,0 +1,11 @@
+type Credential = { readonly id: string; readonly publicKey: string; readonly signCount: number };
+type Response = { readonly credentialId: string; readonly authenticatorData: string; readonly clientDataJSON: string; readonly signature: string };
+export const PORT: number;
+export const RP_ID: string;
+export const ORIGIN: string;
+export function anchorOf(cred: { readonly publicKey: string }): string;
+export function credentialFrom(response: { readonly attestationObject: string; readonly clientDataJSON: string }, challenge: Uint8Array): Credential;
+export function challengeFor(sums: Uint8Array): Buffer;
+export function signatureFrom(cred: Credential, response: Response, sums: Uint8Array): string;
+export function serve(html: string, accept: (body: unknown) => string, port?: number): Promise<void>;
+export function main(argv: readonly string[]): Promise<number>;

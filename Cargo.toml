@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+members = ["crates/sandbox-helper"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+publish = false
+license = "Apache-2.0"
+
+[profile.release]
+# Small, auditable, reproducible: no symbols, one codegen unit, abort on panic.
+strip = true
+codegen-units = 1
+lto = true
+panic = "abort"
+# Arithmetic that overflows stops the helper rather than wrapping silently (ASVS V1.4.1).
+overflow-checks = true

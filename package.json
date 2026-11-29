@@ -1,0 +1,35 @@
+{
+  "name": "aas-workspace",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=22.13.0 <23 || >=24.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage && node scripts/check-coverage.mjs",
+    "build:helper": "cargo build --release --locked -p sandbox-helper",
+    "release": "pnpm build:helper && pnpm build && node scripts/release.mjs",
+    "check": "pnpm build:helper && pnpm build && pnpm typecheck && pnpm lint && pnpm test:coverage && node scripts/check-no-private.mjs",
+    "rust:check": "cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked && cargo deny check",
+    "rust:coverage": "cargo llvm-cov --locked --ignore-filename-regex 'sandbox-helper/src/sys\\.rs' --fail-under-lines 90 --fail-under-functions 90 --fail-under-regions 90",
+    "mutation": "stryker run"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@stryker-mutator/core": "10.0.0",
+    "@types/node": "22.20.2",
+    "@vitest/coverage-v8": "5.0.5",
+    "eslint": "10.11.0",
+    "fast-check": "4.10.2",
+    "playwright-core": "1.64.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.71.0",
+    "vitest": "5.0.5"
+  }
+}

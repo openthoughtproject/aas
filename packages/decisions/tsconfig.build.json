@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "dist", "paths": { "@huggingface/tokenizers": ["./types/tokenizers.d.ts"] } },
+  "include": ["src/**/*.ts"]
+}

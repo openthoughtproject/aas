@@ -1,0 +1,20 @@
+{
+  "name": "@aas/cli",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "aas": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "dependencies": {
+    "@aas/core": "workspace:*",
+    "@aas/library": "workspace:*"
+  }
+}

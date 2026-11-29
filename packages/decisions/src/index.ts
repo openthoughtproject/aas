@@ -1,0 +1,12 @@
+export type { CompletionFacts, DedupFacts, GrantFacts, Provenance } from './rules.js';
+export { completionRule, dedupRule, grantRule } from './rules.js';
+export type { CompletionVerdict, DedupSubject, GrantVerdict, LayaOpinion } from './verdicts.js';
+export { completionVerdict, grantVerdict, housekeepingMerge, isSecurityDedup, opinionOf } from './verdicts.js';
+export type { Assembled, Question } from './assemble.js';
+export { CAPS, STATEMENTS, assemble, readsAsEnglish } from './assemble.js';
+export type { Engine, NoulAnswer } from './laya.js';
+export { Laya, MAX_WAITING, ROUND1, ROUND1_BUILD, readAnswer } from './laya.js';
+export type { EngineDeps, EngineMessage, EngineServer } from './remote.js';
+export { MAX_QUESTION, RemoteEngine, STUCK_MS, engineMain, engineProgram, processDeps, serveEngine } from './remote.js';
+export type { SecondOpinion } from './opinion.js';
+export { describeAuthority, secondOpinion, textOf } from './opinion.js';

@@ -1,0 +1,28 @@
+export type Entry = { path: string; data: Buffer; mode: number };
+type Io = { stdout: { write(chunk: string): unknown }; stderr: { write(chunk: string): unknown } };
+export const NODE_VERSION: string;
+export const SHIP: Readonly<Record<string, readonly string[]>>;
+export const SKIP: Readonly<Record<string, string>>;
+export function tar(entries: readonly Entry[]): Buffer;
+export function filesUnder(dir: string, prefix: string): Entry[];
+export function shipped(root?: string): Map<string, string>;
+export function launcher(entry: string): Buffer;
+export function sign(text: string, key: string): string;
+export function installer(publicKey: string, root?: string): string;
+export function writeRelease(out: string, file: string, archive: Buffer, key: string, root?: string, extra?: readonly { name: string; sha256: string }[]): string;
+export const LAYA_FILES: readonly string[];
+export const LAYA_BUNDLE: string;
+export function writeBundle(dir: string, file: string, hashes?: Readonly<Record<string, string>>): string;
+export function build(o: {
+  version: string; out: string; key: string; helper: string; laya?: string; layaHashes?: Readonly<Record<string, string>>;
+  runtime?: string; platform?: string; arch?: string; root?: string; trust?: 'release' | 'development';
+}): { file: string; sums: string; entries: string[] };
+export function releaseTrust(trustJs: string, trust: 'release' | 'development'): string;
+export function sbom(o: { version: string; root?: string; runtime: string; helper: string }): string;
+export function main(argv: readonly string[], io: Io, nodeVersion?: string): number;
+export const ALLOWED_LICENCES: readonly string[];
+export const LICENCE_TEXT: Readonly<Record<string, string>>;
+export const NOTES: Readonly<Record<string, string>>;
+export const LAYA_NOTICE: string;
+export function notices(o?: { root?: string; runtime?: string; cargoHome?: string }): string;
+export function stray(dist: string, src: string): string[];

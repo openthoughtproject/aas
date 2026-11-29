@@ -1,0 +1,28 @@
+# cargo-deny policy (docs/security/supply-chain.md). Run: cargo deny check
+[graph]
+all-features = true
+
+[advisories]
+# Any known vulnerability, unmaintained or yanked crate fails the build.
+unmaintained = "all"
+yanked = "deny"
+
+[licenses]
+# Apache-2.0-compatible permissive licences only (decision log §18).
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0"]
+confidence-threshold = 0.93
+# The list is the policy for future dependencies, so unused entries are expected today.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Our own crates are unpublished (publish = false) until the licence is settled (§18).
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+
+[sources]
+# crates.io only: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"

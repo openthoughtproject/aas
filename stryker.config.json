@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "packageManager": "pnpm",
+  "testRunner": "command",
+  "commandRunner": { "command": "pnpm exec vitest run packages/core/test --reporter=dot --bail=1" },
+  "coverageAnalysis": "off",
+  "mutate": [
+    "packages/core/src/wall/**/*.ts",
+    "packages/core/src/crypto/**/*.ts",
+    "packages/core/src/canonical/**/*.ts"
+  ],
+  "reporters": ["clear-text", "json"],
+  "jsonReporter": { "fileName": "reports/mutation/mutation.json" },
+  "thresholds": { "high": 95, "low": 90, "break": 90 },
+  "concurrency": 6,
+  "timeoutMS": 30000
+}

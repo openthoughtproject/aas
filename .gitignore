@@ -1,0 +1,13 @@
+node_modules/
+dist/
+coverage/
+target/
+*.tsbuildinfo
+.DS_Store
+# Fixtures from the private store are mounted, never copied in (docs/security/private-fixtures.md).
+fixtures-private/
+# CI checks the private store out here; it must never be committed.
+aas-private/
+reports/
+.stryker-tmp/
+reports-mutation.log

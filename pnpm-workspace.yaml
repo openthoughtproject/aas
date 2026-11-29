@@ -1,0 +1,19 @@
+packages:
+  - packages/*
+
+# Supply chain (docs/security/supply-chain.md). pnpm 11 reads these here; .npmrc settings are ignored.
+saveExact: true
+ignoreScripts: true
+engineStrict: true
+# Two weeks, in minutes: a version must be this old before it can be installed.
+minimumReleaseAge: 20160
+# No dependency may run a build script unless listed here (none are).
+onlyBuiltDependencies: []
+
+# Security floors for transitive test tooling (docs/security/dependency-reviews.md).
+overrides:
+  vite: 8.3.4
+  source-map-js: 1.2.2
+  fast-uri: 3.1.9
+  qs: 6.16.2
+  minimatch: 11.0.2
