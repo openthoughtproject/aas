@@ -15,7 +15,7 @@ import type { AttemptOutcome, Authority, CanonicalPath, Money, CapabilityToken, 
 import { AasFailure, describeError, diagnosticLine, restrictCustody, MAX_VIEW, authorityWithin, checkPreset, classifyCommand, moneyWithin, needsHuman, callScope, canonicalPath, canonicalise, checkToken, cleanView, contractStatus, effectiveAuthority, fingerprint, mintToken, parseToolRef, pathsSubset, timestamp, toolHash, verifyDecision } from '@aas/core';
 import type { Flagged, LaunchRequest, Platform, SandboxPolicy } from '@aas/sandbox';
 import { helperArguments, homeFolders } from '@aas/sandbox';
-import { addRequest, asLeader, attemptPlace, audited, closeAttempt, groupSpend, liveAttempt, priceOf, recordEvidence, recordSpend, spendSince, taskSpend, forgetProcess, pruneTokens, raiseFence, recordProcess, withdrawRequests, decision, grantedTool, grantedTools, isRevoked, issueToken, loadContract, pendingRequests, redeemToken, request, revokeContract, rootSuccessor, approvedToAct, markHandled, passkeys, passkey, revokePasskey, projectAnchor, together, verifyAudit } from '@aas/store';
+import { addRequest, asLeader, attemptPlace, audited, closeAttempt, groupSpend, liveAttempt, priceOf, recordEvidence, recordSpend, spendSince, taskSpend, forgetProcess, pruneTokens, raiseFence, recordProcess, withdrawRequests, decision, grantedTool, grantedTools, isRevoked, issueToken, loadContract, pendingRequests, redeemToken, request, revokeContract, rootSuccessor, approvedToAct, markHandled, passkeys, passkey, revokePasskey, projectAnchor, together, verifyAudit, withPasskey } from '@aas/store';
 import type { ConsoleView } from './page.js';
 import type { FileChange } from './changes.js';
 import { ADD_PASSKEY_MS, ApprovalPage, MAX_TOGETHER } from './page.js';
@@ -692,6 +692,15 @@ export class Sentinel {
     return this.hands.writeFiles(files);
   }
 
+  /**
+   * A one-time link to register a passkey (aas register, the console's setup): the first one, during setup; or
+   * another, under an approved request to add one. Only the leader gives it.
+   */
+  registerLink(): string {
+    this.requireLease();
+    return this.page.link('register', approvedToAct(this.options.db, 'passkey add', new Date(Date.parse(this.now()) - ADD_PASSKEY_MS).toISOString())[0]?.id);
+  }
+
   /** Stops one running attempt's whole process group, if it runs here. */
   stopAttempt(attemptId: string): boolean {
     return this.stopWhere((a) => a.id === attemptId) > 0;
@@ -723,7 +732,8 @@ export class Sentinel {
       case 'feed':
         this.requireLease();
         return {
-          pending: pendingRequests(this.options.db).map((p) => ({ id: p.id, view: p.view, requestedAt: p.requestedAt, preset: p.preset })),
+          // Whether each is decided with your passkey, or is routine work you answer without one.
+          pending: pendingRequests(this.options.db).map((p) => ({ id: p.id, view: p.view, requestedAt: p.requestedAt, preset: p.preset, passkey: withPasskey(this.options.db, p) })),
           // Groups that ended in the last day, and why, so a run that failed is never silent (decision log §84).
           ended: this.options.db.prepare('SELECT group_id AS "group", how, reason, at FROM group_endings WHERE at >= ? ORDER BY at DESC LIMIT 20')
             .all(new Date(Date.parse(this.now()) - 24 * 3_600_000).toISOString()) as unknown as Json,
@@ -746,9 +756,7 @@ export class Sentinel {
         return { url: this.page.link('approve', [...new Set(ids)]), requests: [...new Set(ids)] };
       }
       case 'register-link':
-        this.requireLease();
-        // The first passkey, during setup; or another, under an approved request to add one.
-        return { url: this.page.link('register', approvedToAct(this.options.db, 'passkey add', new Date(Date.parse(this.now()) - ADD_PASSKEY_MS).toISOString())[0]?.id) };
+        return { url: this.registerLink() };
       case 'passkeys':
         return { passkeys: passkeys(this.options.db) };
       case 'audit-export':

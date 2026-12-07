@@ -95,7 +95,31 @@ describe('aas', () => {
       { request: 'judge-a', group: 'tidy-1', goal: 'done', laya: null },
       { request: 'judge-b', group: 'tidy-1', goal: 'read', laya: { opinion: 'unsure' } },
       { request: 'judge-c', group: 'tidy-2', goal: 'done', laya: { opinion: 'met', percent: 87 } },
-    ] })).toBe('judge-a  tidy-1: done  Laya: no opinion\njudge-b  tidy-1: read  Laya: unsure\njudge-c  tidy-2: done  Laya: met (87%)\nDecide each with aas approve <request>.\n');
+    ] })).toBe('judge-a  tidy-1: done  Laya: no opinion\njudge-b  tidy-1: read  Laya: unsure\njudge-c  tidy-2: done  Laya: met (87%)\nJudge each with aas judge <request> met|unmet (no passkey needed).\n');
+    // Judged, with no passkey.
+    expect(human('judge', { request: 'judge-a', decided: 'approve' })).toBe('Judged judge-a: met.\n');
+    expect(human('judge', { request: 'judge-b', decided: 'deny' })).toBe('Judged judge-b: not met.\n');
+  });
+
+  it('says routine work started or was decided at once, and what still needs the passkey', () => {
+    expect(human('start', { request: 'start-g-1', group: 'g-1', requests: ['start-g-1'], started: true })).toBe('Starting g-1, within the project\'s grant. aas groups shows how it goes.\n');
+    expect(human('start', { request: 's', group: 'g-1', requests: ['grant-1', 's'], started: false, url: 'http://localhost:1/approve?t=x' })).toBe('Asked to start g-1, with what it needs first. Approve them together with your passkey (the link works once):\nhttp://localhost:1/approve?t=x\n');
+    expect(human('end', { request: 'end-g-1', group: 'g', decided: true })).toBe('Ending g: its running work winds down.\n');
+    expect(human('renew', { request: 'renew-g-1', group: 'g', decided: true })).toBe('Renewing g now.\n');
+    expect(human('renew', { request: 'renew-g-2', group: 'g', decided: false })).toBe('Asked, since it adds tools. Approve it with your passkey: aas approve renew-g-2\n');
+    expect(human('answer', { request: 'run-plan-goal-1', decided: 'approve' })).toBe('Approved run-plan-goal-1, with no passkey.\n');
+    expect(human('answer', { request: 'run-plan-goal-1', decided: 'deny' })).toBe('Denied run-plan-goal-1, with no passkey.\n');
+    // The feed says which requests need no passkey, and how to answer them.
+    expect(human('feed', { pending: [{ id: 'judge-1', view: 'Is it done?', requestedAt: 'T', passkey: false }, { id: 'grant-1', view: 'Grant?', requestedAt: 'T', passkey: true }], ended: [] }))
+      .toBe('judge-1  T\n  Is it done?\n  No passkey needed: aas answer judge-1 yes|no\ngrant-1  T\n  Grant?\n');
+  });
+
+  it('refuses a judgement or an answer that is not met or unmet, yes or no, before asking the Sentinel', async () => {
+    for (const [argv, said] of [[['judge', 'j-1', 'maybe'], 'met or unmet'], [['answer', 'r-1', 'ok'], 'yes or no'], [['judge', 'j-1'], 'aas judge <request> met|unmet'], [['answer', 'r-1'], 'takes exactly 2 arguments']] as const) {
+      const { io, err } = capture();
+      expect(await run([...argv, '--state-dir', join(tmpdir(), 'aas-no-sentinel-here')], io)).toBe(2);
+      expect(err.join('')).toContain(said);
+    }
   });
 
   it('says which keys a rotation replaced', () => {

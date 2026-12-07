@@ -8,6 +8,8 @@ import { addPasskey, approvePrice, open } from '@aas/store';
 import { money } from '@aas/core';
 import { startHost } from '@aas/service';
 import { ask } from '../support/e2e.js';
+import { inGroup, killGroups } from '../support/groups.ts';
+import { NO_MODE_FILE } from '../support/mode.ts';
 
 /**
  * Phase 11's proof: work started from aas.yaml survives the leader being killed mid-task. The leader runs in its own
@@ -17,6 +19,7 @@ import { ask } from '../support/e2e.js';
 const helper = process.env.AAS_SANDBOX_HELPER ?? join(import.meta.dirname, '../../target/release/sandbox-helper');
 const dir = realpathSync(mkdtempSync('/tmp/aas-wf-'));
 afterAll(() => {
+  killGroups();
   rmSync(dir, { recursive: true, force: true });
 });
 const until = async (check: () => boolean | Promise<boolean>, ms = 30_000): Promise<void> => {
@@ -38,10 +41,10 @@ describe('work across a leader change', () => {
     const keys = join(dir, 'keys');
     // The first attempt marks that it started, then works for a long time; the next one finishes at once.
     const script = 'if [ -f src/started ]; then echo again > src/done.txt; else : > src/started; sleep 61; fi';
-    const leader = spawn(process.execPath, ['--no-warnings', join(import.meta.dirname, 'fixtures', 'work-node.mjs'), state, keys, helper, 'na', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const leader = inGroup(spawn(process.execPath, ['--no-warnings', join(import.meta.dirname, 'fixtures', 'work-node.mjs'), state, keys, helper, 'na', script], { stdio: ['ignore', 'pipe', 'inherit'], detached: true }));
     await new Promise<void>((resolve) => leader.stdout.once('data', () => resolve()));
     const standIn = { name: 'stand-in', api: 'openai-chat' as const, installRoots: () => [], configure: () => ({ args: ['-c', script], env: {} }) };
-    const follower = await startHost({ stateDir: state, keyDir: keys, helper, requiresAas: '0.1.0', node: 'nb', tickMs: 50, leaseTtlMs: 400, supervised: true,
+    const follower = await startHost({ stateDir: state, keyDir: keys, helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, node: 'nb', tickMs: 50, leaseTtlMs: 400, supervised: true,
       work: { adapters: { opencode: standIn }, agent: () => ({ binary: '/bin/sh', upstream: { baseUrl: 'https://api.example.com/v1', key: 'sk-never-seen', api: 'openai-chat' } }) } });
     try {
       const project = join(dir, 'slow');
@@ -57,7 +60,8 @@ describe('work across a leader change', () => {
       approvePrice(db, { model: 'm', inputPerMTok: money(0n, 'USD'), outputPerMTok: money(0n, 'USD') }, 'test', new Date().toISOString() as never);
       approve(db, ((await ask(control, { id: '1', op: 'grant' })) as { data: { request: string } }).data.request);
       await until(() => db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() !== undefined);
-      approve(db, ((await ask(control, { id: '2', op: 'start', group: 'slow' })) as { data: { request: string } }).data.request);
+      // Started at once, with no passkey: the grant and the price are in place.
+      expect(await ask(control, { id: '2', op: 'start', group: 'slow' })).toMatchObject({ ok: true, data: { started: true } });
       // The leader's agent is at work: kill the leader.
       await until(() => existsSync(join(project, 'src', 'started')));
       expect(spawnSync('pgrep', ['-f', 'sleep 61']).stdout.toString().trim()).not.toBe('');
@@ -76,7 +80,9 @@ describe('work across a leader change', () => {
       await until(() => spawnSync('pgrep', ['-f', 'sleep 61']).stdout.toString().trim() === '');
       // The goal is checked and judged; the group succeeds on the new leader.
       await until(() => db.prepare("SELECT 1 FROM approval_requests WHERE json_extract(body, '$.subject.ask') = 'judge'").get() !== undefined, 60_000);
-      approve(db, (db.prepare("SELECT id FROM approval_requests WHERE json_extract(body, '$.subject.ask') = 'judge'").get() as { id: string }).id);
+      // Judged by the person, with no passkey.
+      const judge = (db.prepare("SELECT id FROM approval_requests WHERE json_extract(body, '$.subject.ask') = 'judge'").get() as { id: string }).id;
+      expect(await ask(control, { id: '4', op: 'answer', request: judge, decision: 'approve', ask: 'judge' })).toMatchObject({ ok: true, data: { request: judge, decided: 'approve' } });
       await until(() => (db.prepare("SELECT state FROM task_groups WHERE id = 'slow-1'").get() as { state: string }).state === 'succeeded');
       expect(await ask(control, { id: '3', op: 'status' })).toMatchObject({ ok: true, data: { node: 'nb', leader: true } });
       db.close();

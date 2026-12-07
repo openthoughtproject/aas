@@ -1,9 +1,27 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { describe, expect, it } from 'vitest';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
 import { generateKeyPair, seedCustody, verify } from '@aas/core';
 import { CONSOLE_IDLE_MS, CONSOLE_SESSION_MS, MachineConsole } from '../src/console.js';
 
 const custody = seedCustody(generateKeyPair().privateKey);
+
+// A built console, as packages/console's build lays it out: the page, its files, and things that must never be served.
+const work = realpathSync(mkdtempSync(join(tmpdir(), 'aas-console-app-')));
+afterAll(() => {
+  rmSync(work, { recursive: true, force: true });
+});
+const app = join(work, 'dist');
+mkdirSync(join(app, 'assets'), { recursive: true });
+writeFileSync(join(app, 'index.html'), '<!doctype html>\n<html>\n  <head>\n    <title>AAS</title>\n    <script type="module" src="/console/assets/app.js"></script>\n  </head>\n  <body></body>\n</html>\n');
+writeFileSync(join(app, 'assets', 'app.js'), 'console.log(1);\n');
+writeFileSync(join(app, 'assets', 'font.woff2'), Buffer.from([0x77, 0x4f, 0x46, 0x32, 0x00, 0xff]));
+writeFileSync(join(work, 'secret.js'), 'secret');
+symlinkSync(join(work, 'secret.js'), join(app, 'assets', 'out.js'));
+mkdirSync(join(app, 'assets', 'dir.js'));
 
 /** A GET with full control of its headers (fetch will not send a different Host). */
 function get(origin: string, path: string, headers: Record<string, string> = {}, method = 'GET', payload?: string): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
@@ -22,7 +40,7 @@ function get(origin: string, path: string, headers: Record<string, string> = {},
 describe('the console for the machine', () => {
   it('opens once from a link into a session, serves its page under a nonce and its data, and nothing without the session', async () => {
     let now = 1_000_000;
-    const c = new MachineConsole({ custody, data: () => Promise.resolve({ projects: [{ name: 'novel' }] }), page: (nonce) => `<script nonce="${nonce}">ok</script>`, nowMs: () => now });
+    const c = new MachineConsole({ custody, data: () => Promise.resolve({ projects: [{ name: 'novel' }] }), app, nowMs: () => now });
     const origin = await c.start();
     try {
       expect(origin).toMatch(/^http:\/\/localhost:\d+$/);
@@ -42,8 +60,19 @@ describe('the console for the machine', () => {
       expect((await get(origin, new URL(link).pathname + new URL(link).search)).status).toBe(403);
       const page = await get(origin, '/console', { 'x-aas-session': session });
       expect(page.status).toBe(200);
-      const nonce = /nonce="([^"]+)"/.exec(page.body)?.[1] ?? '';
-      expect(page.headers['content-security-policy']).toContain(`script-src 'nonce-${nonce}'`);
+      // The built page, its nonce handed to the one style element a library adds; scripts and styles from itself.
+      const nonce = /<meta name="aas-nonce" content="([^"]+)" \/>/.exec(page.body)?.[1] ?? '';
+      expect(nonce).toMatch(/^[A-Za-z0-9_-]{16,}$/);
+      expect(page.body).toContain('<script type="module" src="/console/assets/app.js">');
+      expect(page.headers['content-security-policy']).toBe(`default-src 'none'; script-src 'self'; style-src 'self' 'nonce-${nonce}'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'`);
+      // Its files, by kind; nothing above the build, through a link out of it, of another kind, or that is a folder.
+      const js = await get(origin, '/console/assets/app.js');
+      expect([js.status, js.headers['content-type'], js.body]).toEqual([200, 'text/javascript; charset=utf-8', 'console.log(1);\n']);
+      const font = await get(origin, '/console/assets/font.woff2');
+      expect([font.status, font.headers['content-type']]).toEqual([200, 'font/woff2']);
+      for (const bad of ['/console/assets/%2e%2e/secret.js', '/console/assets//app.js', '/console/assets/out.js', '/console/index.html', '/console/assets/missing.js', '/console/assets/dir.js', `/console/${'a'.repeat(201)}.js`]) {
+        expect((await get(origin, bad)).status, bad).toBe(404);
+      }
       expect(page.headers['cache-control']).toBe('no-store');
       expect(JSON.parse((await get(origin, '/data', { 'x-aas-session': session })).body)).toEqual({ ok: true, data: { projects: [{ name: 'novel' }] } });
       expect((await get(origin, '/nothing', { 'x-aas-session': session })).status).toBe(404);
@@ -76,7 +105,7 @@ describe('the console for the machine', () => {
   });
 
   it('answers a failure to gather its data without a stack, and refuses a request with no session at all', async () => {
-    const c = new MachineConsole({ custody, data: () => Promise.reject(new Error('a project is busy')), page: () => '' });
+    const c = new MachineConsole({ custody, data: () => Promise.reject(new Error('a project is busy')), app });
     const origin = await c.start();
     const errors: string[] = [];
     const write = process.stderr.write.bind(process.stderr);
@@ -98,7 +127,7 @@ describe('the console for the machine', () => {
 
   it('passes a decision to the project it is for, only from its own page in its session', async () => {
     const calls: unknown[] = [];
-    const c = new MachineConsole({ custody, data: () => Promise.resolve(null), page: () => '',
+    const c = new MachineConsole({ custody, data: () => Promise.resolve(null), app,
       challenge: (project, ids, decision, shown) => { calls.push(['challenge', project, ids, decision, shown]); return { challenge: 'c' }; },
       decide: (project, ids, body, origin) => { calls.push(['decide', project, ids, body.decision, origin]); return { decided: body.decision as string }; },
       act: (project, op, args) => { calls.push([op, project, args]); return { ok: op }; },
@@ -130,6 +159,17 @@ describe('the console for the machine', () => {
       await get(origin, '/stop', { 'x-aas-session': session, origin, ...json }, 'POST', JSON.stringify({ project: 'p1', group: 'tests-1' }));
       expect(calls).toEqual([['start', 'p1', { group: 'Write the docs', hours: 2, budget: '1.00 USD' }], ['start', 'p1', { group: 'tests' }], ['stop-group', 'p1', { group: 'tests-1' }]]);
       expect((await get(origin, '/stop', { 'x-aas-session': session, origin, ...json }, 'POST', JSON.stringify({ group: 'x' }))).status).toBe(400);
+      // A routine request answered with no passkey goes to the project as well, with only the fields it takes; the
+      // project decides whether it may be answered so.
+      calls.length = 0;
+      expect(JSON.parse((await get(origin, '/answer', { 'x-aas-session': session, origin, ...json }, 'POST', JSON.stringify({ project: 'p1', request: 'judge-1', decision: 'approve', channel: 'cli' }))).body)).toEqual({ ok: true, data: { ok: 'answer' } });
+      expect(calls).toEqual([['answer', 'p1', { request: 'judge-1', decision: 'approve' }]]);
+      for (const bad of [{ request: 'judge-1', decision: 'approve' }, { project: 'p1', decision: 'deny' }, { project: 'p1', request: 'judge-1', decision: 'maybe' }]) {
+        expect((await get(origin, '/answer', { 'x-aas-session': session, origin, ...json }, 'POST', JSON.stringify(bad))).status).toBe(400);
+      }
+      expect((await get(origin, '/answer', { origin, ...json }, 'POST', JSON.stringify({ project: 'p1', request: 'judge-1', decision: 'deny' }))).status).toBe(403);
+      expect((await get(origin, '/answer', { 'x-aas-session': session, origin: 'http://localhost:1', ...json }, 'POST', JSON.stringify({ project: 'p1', request: 'judge-1', decision: 'deny' }))).status).toBe(403);
+      expect(calls).toHaveLength(1);
       expect(JSON.parse((await get(origin, '/stop', { 'x-aas-session': session, origin, ...json }, 'POST', JSON.stringify({ project: 'p1', group: 5 }))).body)).toEqual({ ok: true, data: { ok: 'stop-group' } });
       // Sharing a library goes to the project, with only the fields it takes, and the console's own origin.
       calls.length = 0;
@@ -151,13 +191,51 @@ describe('the console for the machine', () => {
   });
 
   it('proves to the command line that it is the one listening, and refuses a malformed challenge', async () => {
-    const c = new MachineConsole({ custody, data: () => Promise.resolve(null), page: () => '' });
+    const c = new MachineConsole({ custody, data: () => Promise.resolve(null), app: join(work, 'not-built') });
     const origin = await c.start();
     try {
       const challenge = 'a'.repeat(43);
       const r = JSON.parse((await get(origin, `/listener?c=${challenge}`)).body) as { data: { signature: never } };
       expect(verify('ui.listener', { challenge, origin }, r.data.signature, custody.publicKey('ui.listener'))).toBe(true);
       expect((await get(origin, '/listener?c=short')).status).toBe(400);
+      // A console that was never built says so, rather than serving a blank page.
+      expect(JSON.parse((await get(origin, '/console')).body)).toMatchObject({ ok: false, error: { message: 'The console is not built: run pnpm build.' } });
+    } finally {
+      await c.close();
+    }
+  });
+
+  it('closes while a page still holds a request open, as a tab left polling would', { timeout: 10_000 }, async () => {
+    const c = new MachineConsole({ custody, data: () => Promise.resolve(null), app });
+    const origin = await c.start();
+    const u = new URL(origin);
+    // A request whose headers are still arriving: its connection is in use, so closing must end it, not wait for it.
+    const held = connect(Number(u.port), '127.0.0.1');
+    const ended = new Promise((r) => { held.on('close', r); });
+    held.on('error', () => undefined);
+    await new Promise((r) => { held.on('connect', r); });
+    held.write(`GET /data HTTP/1.1\r\nHost: ${u.host}\r\n`);
+    await new Promise((r) => setTimeout(r, 100));
+    await c.close();
+    await ended;
+  });
+
+  it('sets the machine up through its session alone, handing each step its arguments', async () => {
+    const steps: [string, unknown][] = [];
+    const c = new MachineConsole({ custody, data: () => Promise.resolve(null), app, setup: (op, args) => { steps.push([op, args]); return Promise.resolve({ did: op }); } });
+    const origin = await c.start();
+    try {
+      const link = c.link();
+      const session = String((await get(origin, new URL(link).pathname + new URL(link).search)).headers.location).split('#s=')[1] ?? '';
+      const json = { 'content-type': 'application/json' };
+      const post = (body: unknown, headers: Record<string, string> = { 'x-aas-session': session, origin }) => get(origin, '/setup', { ...json, ...headers }, 'POST', JSON.stringify(body));
+      expect(JSON.parse((await post({ op: 'connect', name: 'claude-code', key: 'sk-ant-k' })).body)).toEqual({ ok: true, data: { did: 'connect' } });
+      expect(JSON.parse((await post({ name: 'x' })).body)).toEqual({ ok: true, data: { did: '' } });
+      expect(steps).toEqual([['connect', { name: 'claude-code', key: 'sk-ant-k' }], ['', { name: 'x' }]]);
+      // Never without the session, or from another page.
+      expect((await post({ op: 'detect' }, { origin })).status).toBe(403);
+      expect((await post({ op: 'detect' }, { 'x-aas-session': session, origin: 'http://localhost:1' })).status).toBe(403);
+      expect(steps).toHaveLength(2);
     } finally {
       await c.close();
     }

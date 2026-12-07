@@ -2,7 +2,7 @@ export type { Service, ServiceOptions } from './service.js';
 export { completeApproved, custodyFor, rotateKeys, startService } from './service.js';
 export { completeGrants, requestGrant } from './grant.js';
 export type { MachineService, Proc } from './main.js';
-export { announce, desktopNotice, reportToService, runProgram, runService, runSentinel } from './main.js';
+export { NODE_STOP_MS, announce, desktopNotice, reportToService, runProgram, runService, runSentinel } from './main.js';
 export type { Machine, MachineOptions } from './nodes.js';
 export { cores, nodeCount, startMachine } from './nodes.js';
 export type { Host, HostOptions } from './host.js';

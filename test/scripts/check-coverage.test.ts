@@ -34,6 +34,16 @@ describe('sourceInventory', () => {
     const files = sourceInventory(root).map((f) => path.relative(root, f)).sort();
     expect(files).toEqual(['packages/core/src/a.ts', 'packages/core/src/deep/b.ts', 'scripts/s.mjs']);
   });
+
+  it('leaves out the console modules a browser test proves, and counts the rest of the console', () => {
+    const root = workspace(['scripts/s.mjs']);
+    for (const f of ['packages/console/src/lib/api.ts', 'packages/console/src/lib/format.ts', 'packages/console/src/hooks/use-now.ts']) {
+      mkdirSync(path.dirname(path.join(root, f)), { recursive: true });
+      writeFileSync(path.join(root, f), '');
+    }
+    const files = sourceInventory(root).map((f) => path.relative(root, f)).sort();
+    expect(files).toEqual(['packages/console/src/lib/format.ts', 'scripts/s.mjs']);
+  });
 });
 
 describe('verifyCoverage', () => {

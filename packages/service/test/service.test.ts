@@ -5,8 +5,10 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { generateKeyPair, registerPasskey, seedCustody } from '@aas/core';
 import { softwareAuthenticator } from '../../../test/support/authenticator.js';
 import { checkLibrary, initProject, libraryJson, readYaml, signLibrary, writeYaml } from '@aas/library';
-import { PROJECT_MIGRATIONS, addPasskey, currentRoot, ensureKeyDirectory, fileCustody, loadContract, migrate, open, pendingRequests, writeKey } from '@aas/store';
-import { timestamp } from '@aas/core';
+import { PROJECT_MIGRATIONS, addPasskey, addRequest, approvePrice, currentRoot, ensureKeyDirectory, fileCustody, loadContract, migrate, open, pendingRequests, writeKey } from '@aas/store';
+import { money, timestamp } from '@aas/core';
+import { writeProject } from '@aas/library';
+import { MachineConsole } from '../src/console.js';
 import { seedSigned } from '../../../test/support/contracts.js';
 
 const T = timestamp('2026-11-18T09:00:00.000Z');
@@ -179,6 +181,60 @@ describe('the service', () => {
     expect(await refused({ model: '../x', input: '3.00 USD', output: '15.00 USD' })).toMatchObject({ code: 'usage.invalid_argument' });
     expect(await refused({ model: 5, input: '3.00 USD', output: '15.00 USD' })).toMatchObject({ code: 'usage.invalid_argument' });
     await svc.close();
+  });
+
+  it('decides routine work from the console with no passkey, records it as the console\'s, and refuses what needs one', { timeout: 30_000 }, async () => {
+    const project = join(dir, 'p5');
+    mkdirSync(join(project, 'src'), { recursive: true });
+    const p = initProject(project, { name: 'p5', commitLibrary: true });
+    writeFileSync(join(project, 'aas.yaml'), writeProject({ ...p, agent: { name: 'opencode', model: 'scripted' } }));
+    const quiet = { name: 'stand-in', api: 'openai-chat' as const, installRoots: () => [], configure: () => ({ args: ['-c', 'exit 0'], env: {} }) };
+    const svc = await startService({ projectDir: project, stateDir: join(dir, 's5'), keyDir: join(dir, 'k5'), helper, requiresAas: '0.1.0',
+      adapters: { opencode: quiet }, agent: () => ({ binary: '/bin/sh', upstream: { baseUrl: 'https://api.example.com/v1', key: 'sk-never-seen', api: 'openai-chat' } }) });
+    const board = new MachineConsole({ custody: custodyFor(join(dir, 'k5')), data: () => Promise.resolve(null), act: (_project, op, args) => svc.consoleAct(op, args) });
+    const origin = await board.start();
+    try {
+      addPasskey(svc.db, { id: 'pk', publicKey: 'x', signCount: 0 }, T);
+      approvePrice(svc.db, { model: 'scripted', inputPerMTok: money(0n, 'USD'), outputPerMTok: money(0n, 'USD') }, 'test', T);
+      const link = new URL(board.link());
+      const session = String((await fetch(link, { redirect: 'manual' })).headers.get('location')).split('#s=')[1] ?? '';
+      const post = async (path: string, body: object, headers: Record<string, string> = { 'x-aas-session': session, origin }) => {
+        const r = await fetch(`${origin}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+        return { status: r.status, body: await r.json() as { ok: boolean; data?: Record<string, unknown>; error?: { code: string; message: string } } };
+      };
+      // The project's grant needs your passkey: the console cannot answer it.
+      const grant = ((await ask(svc.control, { id: 'g', op: 'grant' })).data as { request: string }).request;
+      expect(await post('/answer', { project: 'p5', request: grant, decision: 'approve' })).toEqual({ status: 403, body: { ok: false, error: { code: 'needs_approval.human_required', message: `This needs your passkey: aas approve ${grant}` } } });
+      // Without the session, or from another page, nothing reaches the project; a malformed answer is refused.
+      expect((await post('/answer', { project: 'p5', request: grant, decision: 'approve' }, { origin })).status).toBe(403);
+      expect((await post('/answer', { project: 'p5', request: grant, decision: 'approve' }, { 'x-aas-session': session, origin: 'http://localhost:1' })).status).toBe(403);
+      expect((await post('/answer', { project: 'p5', decision: 'approve' })).status).toBe(400);
+      expect(svc.db.prepare('SELECT COUNT(*) AS n FROM person_decisions').get()).toEqual({ n: 0 });
+      // A first start brings the grant onto the same page, for one passkey.
+      const first = await post('/start', { project: 'p5', group: 'Write the notes down' });
+      expect(first.body.data).toMatchObject({ requests: [grant, first.body.data?.request], started: false });
+      const h = (svc.db.prepare('SELECT request_hash FROM approval_requests WHERE id = ?').get(grant) as { request_hash: string }).request_hash;
+      svc.db.prepare("INSERT INTO approvals (request, request_hash, decision, decided_at, credential, sign_count, signature, assertion) VALUES (?, ?, 'approve', ?, 'pk', 1, '{}', '{}')").run(grant, h, T);
+      for (let i = 0; i < 80 && svc.db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() === undefined; i += 1) await new Promise((r) => setTimeout(r, 50));
+      // With the grant in place it starts at once, as decided through the console.
+      const started = await post('/start', { project: 'p5', group: 'Write the notes down' });
+      expect(started.body.data).toMatchObject({ request: first.body.data?.request, group: 'goal-1', started: true });
+      expect(svc.db.prepare('SELECT decision, channel FROM person_decisions WHERE request = ?').get(String(started.body.data?.request))).toEqual({ decision: 'approve', channel: 'console' });
+      // A goal's judgement, answered from the console with no passkey: the record says so, and through which channel.
+      addRequest(svc.db, { id: 'judge-c', projectId: p.id, subject: { ask: 'judge', group: 'goal-1', goal: 'goal', work: 'w' }, view: 'Is the goal met?', requestedBy: { supervisor: 's' }, requestedAt: T, preset: 'supervised' });
+      expect(await post('/answer', { project: 'p5', request: 'judge-c', decision: 'deny' })).toEqual({ status: 200, body: { ok: true, data: { request: 'judge-c', decided: 'deny' } } });
+      const decided = (svc.db.prepare("SELECT body FROM audit_entries WHERE json_extract(body, '$.event') = 'approval.decided' AND json_extract(body, '$.request') = 'judge-c'").get() as { body: string }).body;
+      expect(JSON.parse(decided)).toMatchObject({ decision: 'deny', passkey: false, channel: 'console' });
+      // Decided by the person, it cannot then be decided with a passkey: the page refuses it, and so does the database.
+      expect(() => svc.sentinel.consoleChallenge(['judge-c'], 'approve')).toThrow('That request is no longer pending.');
+      expect(() => svc.db.prepare("INSERT INTO approvals (request, request_hash, decision, decided_at, credential, sign_count, signature, assertion) VALUES ('judge-c', ?, 'approve', ?, 'pk', 2, '{}', '{}')").run((svc.db.prepare("SELECT request_hash FROM approval_requests WHERE id = 'judge-c'").get() as { request_hash: string }).request_hash, T)).toThrow('a request is decided once');
+      // Stopping a group from the console still needs no passkey.
+      for (let i = 0; i < 80 && svc.db.prepare("SELECT 1 FROM task_groups WHERE id = 'goal-1'").get() === undefined; i += 1) await new Promise((r) => setTimeout(r, 50));
+      expect(svc.consoleAct('stop-group', { group: 'goal-1' })).toEqual({ stopped: 'goal-1' });
+    } finally {
+      await board.close();
+      await svc.close();
+    }
   });
 });
 

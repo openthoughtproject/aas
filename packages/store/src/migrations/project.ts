@@ -763,4 +763,52 @@ CREATE TRIGGER attempt_changes_final_d BEFORE DELETE ON attempt_changes
   BEGIN SELECT RAISE(ABORT, 'an attempt''s changes are final'); END;
 `,
   },
+  {
+    version: 6,
+    name: 'person decisions',
+    sql: `
+-- Routine work is decided by the person without a passkey (founder ruling, 2026-12-04): a start they asked for, the
+-- agent's plan, a goal's judgement, ending a group, and renewing one with no new tools. Each decision names the
+-- channel it came through. Authority still needs the passkey: everything else is decided only in approvals, whose
+-- rows stay the passkey's proof. A request is decided once, here or there, never both.
+CREATE TABLE person_decisions (
+  request TEXT PRIMARY KEY REFERENCES approval_requests(id),                    -- decided once
+  request_hash TEXT NOT NULL,
+  decision TEXT NOT NULL CHECK (decision IN ('approve','deny')),
+  channel TEXT NOT NULL CHECK (channel IN ('console','cli')),                  -- the entry point, never the request's word
+  decided_at TEXT NOT NULL
+) STRICT;
+CREATE TRIGGER person_decisions_match_request BEFORE INSERT ON person_decisions
+  WHEN NEW.request_hash IS NOT (SELECT request_hash FROM approval_requests WHERE id = NEW.request)
+  BEGIN SELECT RAISE(ABORT, 'a decision cites exactly the request it decides'); END;
+CREATE TRIGGER person_decisions_once BEFORE INSERT ON person_decisions
+  WHEN EXISTS (SELECT 1 FROM person_decisions WHERE request = NEW.request) OR EXISTS (SELECT 1 FROM approvals WHERE request = NEW.request)
+  BEGIN SELECT RAISE(ABORT, 'a request is decided once'); END;
+CREATE TRIGGER approvals_not_person_decided BEFORE INSERT ON approvals
+  WHEN EXISTS (SELECT 1 FROM person_decisions WHERE request = NEW.request)
+  BEGIN SELECT RAISE(ABORT, 'a request is decided once'); END;
+CREATE TRIGGER person_decisions_final_u BEFORE UPDATE ON person_decisions
+  BEGIN SELECT RAISE(ABORT, 'a decision is final'); END;
+CREATE TRIGGER person_decisions_final_d BEFORE DELETE ON person_decisions
+  BEGIN SELECT RAISE(ABORT, 'a decision is final'); END;
+CREATE TRIGGER person_decisions_not_withdrawn BEFORE INSERT ON person_decisions
+  WHEN EXISTS (SELECT 1 FROM approval_withdrawals WHERE request = NEW.request)
+  BEGIN SELECT RAISE(ABORT, 'a withdrawn request cannot be decided'); END;
+DROP TRIGGER withdrawals_undecided;
+CREATE TRIGGER withdrawals_undecided BEFORE INSERT ON approval_withdrawals
+  WHEN EXISTS (SELECT 1 FROM approvals WHERE request = NEW.request) OR EXISTS (SELECT 1 FROM person_decisions WHERE request = NEW.request)
+  BEGIN SELECT RAISE(ABORT, 'a decided request cannot be withdrawn'); END;
+-- The only kinds a person decides without a passkey: a start the person asked for (requested by them and no one
+-- else), the agent's plan, a goal's judgement, ending a group, and a renewal the person asked for that adds no tools.
+-- A renewal the Sentinel raises is raised because the group may not renew itself (Laya flagged its grant, it holds
+-- network, credentials or writes outside scratch, or it renewed itself too often): authority, so the passkey's.
+CREATE TRIGGER person_decisions_routine BEFORE INSERT ON person_decisions
+  WHEN NOT EXISTS (SELECT 1 FROM approval_requests r WHERE r.id = NEW.request AND (
+      json_extract(r.body, '$.subject.ask') IN ('run plan', 'judge', 'end')
+      OR (json_extract(r.body, '$.subject.ask') = 'start' AND json_extract(r.body, '$.requestedBy') = '{"human":true}')
+      OR (json_extract(r.body, '$.subject.ask') = 'renew' AND json_extract(r.body, '$.requestedBy') = '{"human":true}' AND (json_type(r.body, '$.subject.grants') IS NULL
+        OR (json_type(r.body, '$.subject.grants') = 'array' AND json_array_length(r.body, '$.subject.grants') = 0)))))
+  BEGIN SELECT RAISE(ABORT, 'this needs your passkey: only routine work is decided without one'); END;
+`,
+  },
 ];

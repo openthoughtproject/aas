@@ -33,12 +33,14 @@ Commands:
                           "3.00 USD"; spend on the model is counted at it, and a model without one is not used
   install <source>        Install a library: a file, an https:// URL, or git+https://host/repo.git#ref:path
   groups                  List the project's groups
-  start <group|"goal">    Ask to start a group written in aas.yaml, or to have the agent plan the work for a goal
-                          (a sentence in quotes; --hours and --budget, 2 and "5.00 USD" by default); you decide
-                          with your passkey
+  start <group|"goal">    Start a group written in aas.yaml, or have the agent plan the work for a goal (a sentence
+                          in quotes; --hours and --budget, 2 and "5.00 USD" by default). It starts at once, within
+                          the project's grant; a first start also asks for the grant and the model's price, which you
+                          approve with your passkey
   agent <name>            Set up an agent on this machine: --binary <path> --url <provider>, its key on stdin
-  renew <group>           Ask to renew a standing group (you decide with your passkey); --tools adds tools to it
-  end <group>             Ask to end a group (you decide with your passkey)
+  renew <group>           Renew a standing group now; with --tools, which adds tools to it, you approve with your
+                          passkey
+  end <group>             End a group now; its running work winds down
   doctor                  Check the project, the Sentinel, Laya and the sandbox helper
   release-text <version>  Print the text to sign to endorse the living library as <version>
   publish <version>       Publish the endorsed release (needs --key and --signature)
@@ -51,8 +53,10 @@ Commands:
   feed                    List requests waiting for your decision
   approve [request...]    Print a one-time link to decide what is waiting with your passkey: everything in this
                           project, or the requests named (the start of an id is enough), all with one Touch ID
-  judge                   List the goals waiting for your judgement, with Laya's second opinion; decide each
-                          with aas approve
+  answer <id> yes|no      Answer a routine request without a passkey (an observe project's plan, a goal's
+                          judgement); the start of an id is enough
+  judge [<id> met|unmet]  List the goals waiting for your judgement, with Laya's second opinion; or judge one, with
+                          no passkey
   register                Print a one-time link to register your first passkey, or one more you were approved to add
   audit <verify|export>   Check the audit log's whole chain and every signed checkpoint (--anchors <file> adds
                           ones you kept), or write the checkpoints to keep (--out <file>)
@@ -135,16 +139,17 @@ async function audit(stateDir: string, action: string, options: Record<string, s
   return ask(stateDir, 'audit-verify', { anchors: kept });
 }
 
-const ARITY: Record<string, number> = { setup: 0, open: 0, init: 0, remove: 0, 'rotate-keys': 0, start: 1, agent: 1, judge: 0, pack: 1, unpack: 1, grant: 0, price: 1, install: 1, library: 0, resume: 0, groups: 0, renew: 1, end: 1, doctor: 0, 'release-text': 1, publish: 1, status: 0, feed: 0, approve: 1, register: 0, passkeys: 0, 'sign-out': 0, audit: 1, 'add-passkey': 0, 'revoke-passkey': 1, revoke: 1, stop: 0, version: 0, help: 0 };
+const ARITY: Record<string, number> = { setup: 0, open: 0, init: 0, remove: 0, 'rotate-keys': 0, start: 1, agent: 1, judge: 0, answer: 2, pack: 1, unpack: 1, grant: 0, price: 1, install: 1, library: 0, resume: 0, groups: 0, renew: 1, end: 1, doctor: 0, 'release-text': 1, publish: 1, status: 0, feed: 0, approve: 1, register: 0, passkeys: 0, 'sign-out': 0, audit: 1, 'add-passkey': 0, 'revoke-passkey': 1, revoke: 1, stop: 0, version: 0, help: 0 };
 
 /** What a person reads for each command's answer (exported for tests). */
 export function human(command: string, data: Json): string {
   const d = data as Record<string, unknown>;
   switch (command) {
     case 'feed': {
-      const pending = d.pending as { id: string; view: string; requestedAt: string }[];
       const ended = (d.ended ?? []) as { group: string; how: string; reason: string; at: string }[];
-      const waiting = pending.length === 0 ? 'Nothing is waiting for you.\n' : pending.map((p) => `${p.id}  ${p.requestedAt}\n  ${p.view.split('\n').join('\n  ')}\n`).join('');
+      const pending = d.pending as { id: string; view: string; requestedAt: string; passkey?: boolean }[];
+      // Routine work is answered without a passkey; everything else waits for aas approve.
+      const waiting = pending.length === 0 ? 'Nothing is waiting for you.\n' : pending.map((p) => `${p.id}  ${p.requestedAt}\n  ${p.view.split('\n').join('\n  ')}\n${p.passkey === false ? `  No passkey needed: aas answer ${p.id} yes|no\n` : ''}`).join('');
       return waiting + (ended.length === 0 ? '' : `Ended in the last day:\n${ended.map((e) => `  ${e.group}  ${e.how}: ${ENDINGS[e.reason] ?? e.reason}  ${e.at}\n`).join('')}`);
     }
     case 'open':
@@ -189,7 +194,10 @@ export function human(command: string, data: Json): string {
     }
     case 'renew':
     case 'end':
-      return `Asked. Decide it with: aas approve ${String(d.request)}\n`;
+      if (d.decided !== true) return `Asked, since it adds tools. Approve it with your passkey: aas approve ${String(d.request)}\n`;
+      return command === 'end' ? `Ending ${String(d.group)}: its running work winds down.\n` : `Renewing ${String(d.group)} now.\n`;
+    case 'answer':
+      return `${d.decided === 'approve' ? 'Approved' : 'Denied'} ${String(d.request)}, with no passkey.\n`;
     case 'doctor':
       return `${Object.entries(d).map(([k, v]) => `${k}: ${v === null ? 'none' : String(v as string | boolean)}`).join('\n')}\n`;
     case 'release-text':
@@ -201,13 +209,15 @@ export function human(command: string, data: Json): string {
     case 'pack':
       return `Packed into ${String(d.file)}, exactly as it was signed.\n`;
     case 'judge': {
+      if (d.waiting === undefined) return `Judged ${String(d.request)}: ${d.decided === 'approve' ? 'met' : 'not met'}.\n`;
       const waiting = d.waiting as { request: string; group: string; goal: string; laya: { opinion: string; percent?: number } | null }[];
       if (waiting.length === 0) return 'No goals are waiting for your judgement.\n';
-      return waiting.map((w) => `${w.request}  ${w.group}: ${w.goal}  Laya: ${w.laya === null ? 'no opinion' : w.laya.opinion === 'unsure' ? 'unsure' : `met (${String(w.laya.percent ?? 0)}%)`}\n`).join('') + 'Decide each with aas approve <request>.\n';
+      return waiting.map((w) => `${w.request}  ${w.group}: ${w.goal}  Laya: ${w.laya === null ? 'no opinion' : w.laya.opinion === 'unsure' ? 'unsure' : `met (${String(w.laya.percent ?? 0)}%)`}\n`).join('') + 'Judge each with aas judge <request> met|unmet (no passkey needed).\n';
     }
     case 'agent':
       return `The agent ${String(d.agent)} is set up on this machine. Its install folder, ${String(d.installRoot)}, is readable to it in its sandbox.\n`;
     case 'start': {
+      if (d.started === true) return `Starting ${String(d.group)}, within the project's grant. aas groups shows how it goes.\n`;
       const n = Array.isArray(d.requests) ? d.requests.length : 1;
       const what = n > 1 ? `to start ${String(d.group)}, with ${n === 2 ? 'what it needs first' : 'the grant and prices it needs first'}` : `to start ${String(d.group)}`;
       return `Asked ${what}. Approve ${n > 1 ? 'them together ' : ''}with your passkey (the link works once):\n${String(d.url)}\n`;
@@ -307,8 +317,9 @@ export async function run(argv: readonly string[], io: Io, env: NodeJS.ProcessEn
     const [command = 'help', ...rest] = words;
     const arity = ARITY[command];
     if (arity === undefined) throw new AasFailure('usage.unknown_command', `Unknown command: ${command}`, { command });
-    // aas approve takes any number of requests, or none for everything waiting.
-    if (command !== 'approve' && rest.length !== arity) throw new AasFailure('usage.invalid_argument', arity === 0 ? 'Give one command at a time.' : `${command} takes exactly ${String(arity)} argument.`, { arguments: words });
+    // aas approve takes any number of requests, or none for everything waiting; aas judge lists, or judges one.
+    if (command === 'judge' && rest.length !== 0 && rest.length !== 2) throw new AasFailure('usage.invalid_argument', 'aas judge lists the goals waiting; aas judge <request> met|unmet judges one.', { arguments: words });
+    if (command !== 'approve' && command !== 'judge' && rest.length !== arity) throw new AasFailure('usage.invalid_argument', arity === 0 ? 'Give one command at a time.' : `${command} takes exactly ${String(arity)} argument${arity === 1 ? '' : 's'}.`, { arguments: words });
     if (command === 'version') {
       io.stdout.write(json ? `${JSON.stringify(successEnvelope({ name: 'aas', version: VERSION }))}\n` : `aas ${VERSION}\n`);
       return 0;
@@ -463,10 +474,20 @@ export async function run(argv: readonly string[], io: Io, env: NodeJS.ProcessEn
     else if (command === 'open') data = await openConsole(stateDir);
     else if (command === 'start') {
       const hours = options.hours === undefined ? undefined : Number(options.hours);
-      const asked = await ask(stateDir, 'start', { group: rest[0] ?? '', ...(hours === undefined ? {} : { hours }), ...(options.budget === undefined ? {} : { budget: options.budget }) }) as { request: string; group: string; requests?: string[] };
-      // One link for everything the start needs (decision log §84): the grant and a price too, on a first start.
-      const link = await ask(stateDir, 'approval-link', { requestIds: asked.requests ?? [asked.request] }) as { url: string };
-      data = { ...asked, url: link.url };
+      const asked = await ask(stateDir, 'start', { group: rest[0] ?? '', ...(hours === undefined ? {} : { hours }), ...(options.budget === undefined ? {} : { budget: options.budget }) }) as { request: string; group: string; requests?: string[]; started?: boolean };
+      // Started at once, needing no passkey; or a first start, with one link for the grant and the price it needs too
+      // (decision log §84), all approved with one passkey.
+      if (asked.started === true) data = asked;
+      else {
+        const link = await ask(stateDir, 'approval-link', { requestIds: asked.requests ?? [asked.request] }) as { url: string };
+        data = { ...asked, url: link.url };
+      }
+    } else if (command === 'answer' || (command === 'judge' && rest.length === 2)) {
+      // A routine answer, with no passkey: yes or no to a request, or a goal's judgement, met or unmet.
+      const [id = '', said = ''] = rest;
+      const yes = command === 'judge' ? ['met', 'unmet'] : ['yes', 'no'];
+      if (!yes.includes(said)) throw new AasFailure('usage.invalid_argument', command === 'judge' ? 'Judge a goal met or unmet.' : 'Answer yes or no.', { answer: said });
+      data = await ask(stateDir, 'answer', { request: id, decision: said === yes[0] ? 'approve' : 'deny', ...(command === 'judge' ? { ask: 'judge' } : {}) });
     }
     else if (command === 'price') data = await ask(stateDir, 'price', { model: rest[0] ?? '', ...(options.input === undefined ? {} : { input: options.input }), ...(options.output === undefined ? {} : { output: options.output }), ...(options['cache-write'] === undefined ? {} : { cacheWrite: options['cache-write'] }), ...(options['cache-read'] === undefined ? {} : { cacheRead: options['cache-read'] }) });
     else if (command === 'renew' || command === 'end') data = await ask(stateDir, command, { group: rest[0] ?? '', ...(options.tools === undefined ? {} : { tools: options.tools.split(',') }) });

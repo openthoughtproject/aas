@@ -6,6 +6,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { PROJECT_FILE, readProject, writeProject } from '@aas/library';
 import { fileCustody, open, projectAnchor, registeredProjects, verifyAudit } from '@aas/store';
 import { ask } from '../support/e2e.js';
+import { inGroup, killGroups } from '../support/groups.ts';
 
 /**
  * Phase 9's proof on the real service: aas-sentinel with three node processes, the built aas command line, and the
@@ -14,11 +15,13 @@ import { ask } from '../support/e2e.js';
  * checkpoints is one unbroken chain across the failover.
  */
 
-const sentinel = fileURLToPath(new URL('../../packages/service/dist/bin.js', import.meta.url));
+// The Sentinel, through the test launcher, which never reads this machine's Standard-mode record.
+const sentinel = fileURLToPath(new URL('../support/sentinel-bin.mjs', import.meta.url));
 const cli = fileURLToPath(new URL('../../packages/cli/dist/bin.js', import.meta.url));
 const helper = process.env.AAS_SANDBOX_HELPER ?? join(import.meta.dirname, '../../target/release/sandbox-helper');
 const dir = realpathSync(mkdtempSync('/tmp/aas-failover-'));
 afterAll(() => {
+  killGroups();
   rmSync(dir, { recursive: true, force: true });
 });
 const env = { PATH: process.env.PATH ?? '' };
@@ -45,7 +48,7 @@ type Status = { ok: boolean; data: { node: string; leader: boolean; term: number
 describe('the distributed Sentinel', () => {
   it('loses nothing when the leader is killed mid-write, and keeps one audit chain across the failover', { timeout: 120_000 }, async () => {
     const state = join(dir, 'state');
-    const service = spawn(process.execPath, ['--no-warnings', sentinel, '--state-dir', state, '--helper', helper, '--nodes', '3'], { stdio: ['ignore', 'ignore', 'pipe'], env });
+    const service = inGroup(spawn(process.execPath, ['--no-warnings', sentinel, '--state-dir', state, '--helper', helper, '--nodes', '3'], { stdio: ['ignore', 'ignore', 'pipe'], env, detached: true }));
     let err = '';
     service.stderr.on('data', (d: Buffer) => (err += d.toString()));
     await until(() => err.includes('3 nodes serving every project'), 60_000); // slow to start on a loaded machine
@@ -137,7 +140,7 @@ describe('the distributed Sentinel', () => {
 
   it('hands over when the leader is paused, and keeps both sockets with the new leader when the old one wakes', { timeout: 120_000 }, async () => {
     const state = join(dir, 'paused');
-    const service = spawn(process.execPath, ['--no-warnings', sentinel, '--state-dir', state, '--helper', helper, '--nodes', '3'], { stdio: ['ignore', 'ignore', 'pipe'], env });
+    const service = inGroup(spawn(process.execPath, ['--no-warnings', sentinel, '--state-dir', state, '--helper', helper, '--nodes', '3'], { stdio: ['ignore', 'ignore', 'pipe'], env, detached: true }));
     let err = '';
     service.stderr.on('data', (d: Buffer) => (err += d.toString()));
     await until(() => err.includes('3 nodes serving every project'), 60_000); // slow to start on a loaded machine

@@ -17,8 +17,9 @@ Everything else is something they use, or a record of what they did.
 
 ### You
 The root of trust. You decide what each project may do, approve what goes beyond it, and judge goals that no check
-can prove. You approve with a passkey (Touch ID, or a security key), so only you can approve: not an agent, not
-another program on your machine, not AAS itself.
+can prove. Routine work inside a grant (starting it, its plan, judging a goal, ending or renewing a group) needs no
+passkey. Authority does: you approve it with a passkey (Touch ID, or a security key), so only you can: not an agent,
+not another program on your machine, not AAS itself.
 
 ### The Sentinel
 The authority on your machine. One Sentinel serves all your projects. It alone awards contracts, issues tokens,
@@ -64,8 +65,9 @@ Guardrails only ever tighten. One that AAS enforces is called protection; one it
 ### Group of work
 A team of tasks with a purpose, goals, a budget and a time limit. A **terminal** group has a deadline and succeeds
 only when every goal is met. A **standing** group keeps going under a lease that renews (by itself while its risk is
-low, otherwise with your approval) and never "succeeds". You start a group from `aas.yaml`, or give a goal and let
-the agent plan the tasks; either way it starts only when you approve it.
+low, otherwise when you renew it) and never "succeeds". You start a group from `aas.yaml`, or give a goal and let the
+agent plan the tasks; either way it starts at once, within the project's grant, with no passkey. The first start in a
+project waits for the grant and the model's price, which you approve with your passkey.
 
 ### Supervisor
 Directs and judges one group. It creates the group's tasks, starts their attempts, passes work from one task to the
@@ -108,9 +110,12 @@ The end of a contract and of everything awarded under it (`aas revoke`). Every r
 every node, at once.
 
 ### Approval request
-Anything that needs your decision: a grant, a group to start, a plan to run, a tool call outside a grant, a goal to
-judge. `aas feed` lists them; you decide each on the local web page, with your passkey over exactly what you were
-shown. A request too long to show you whole is refused rather than shown cut short.
+Anything that needs your decision: a grant, a price, a library, a tool call at observe, spending past a budget, a goal
+to judge, a plan to run in an observe project. `aas feed` lists them. What gives authority you decide on the local web
+page, with your passkey over exactly what you were shown. Routine requests (a start you asked for, a plan, a goal's
+judgement, ending a group, renewing one with no new tools) you answer with no passkey, from the console or with
+`aas answer`; the record says so, and through which channel. A request too long to show you whole is refused rather
+than shown cut short.
 
 ### Evidence and judgement
 What a goal's assessment rests on: a check's result, the record of what an attempt did, your judgement, and Laya's

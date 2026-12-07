@@ -382,7 +382,7 @@ export class ApprovalPage {
     const json = JSON.stringify(data).replace(/</g, '\\u003c');
     return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="${policy(nonce)}">
+<meta http-equiv="Content-Security-Policy" content="${policy(nonce).replace(" frame-ancestors 'none';", "")}">
 <title>AAS approval</title>
 <style nonce="${nonce}">${PAGE_STYLE}</style>
 </head><body>${BRAND}<main>
@@ -437,7 +437,7 @@ if (d.kind === 'register') {
     const json = JSON.stringify(data).replace(/</g, '\\u003c');
     return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="${policy(nonce)}">
+<meta http-equiv="Content-Security-Policy" content="${policy(nonce).replace(" frame-ancestors 'none';", "")}">
 <title>AAS console</title>
 <style nonce="${nonce}">${PAGE_STYLE}</style>
 </head><body>${BRAND}
@@ -502,6 +502,9 @@ export function closeServer(server: Server): Promise<void> {
     server.close(() => {
       resolve();
     });
+    // A page left open keeps asking over the same connection, which would otherwise hold the close (and the
+    // Sentinel's stopping) for as long as the tab is open: every connection ends now.
+    server.closeAllConnections();
   });
 }
 
@@ -551,7 +554,7 @@ export const SAFE: Readonly<Record<string, string>> = {
   'content-security-policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
 };
 
-export function send(res: ServerResponse, status: number, type: string, body: string, extra: Record<string, string> = {}): void {
+export function send(res: ServerResponse, status: number, type: string, body: string | Buffer, extra: Record<string, string> = {}): void {
   // Text is always UTF-8, said so.
   res.writeHead(status, { ...SAFE, 'content-type': type.startsWith('text/plain') ? 'text/plain; charset=utf-8' : type, ...extra });
   res.end(body);

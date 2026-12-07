@@ -22,6 +22,10 @@ You are trusted, and so are your operating system and hardware.
   decision, made with a passkey over exactly that request, or over exactly the set of requests shown together on one
   page. One passkey serves every project on the machine: one registered or revoked in any project is registered or
   revoked in all of them, and each project records what it approved.
+- Routine work inside a grant needs no passkey: a start you asked for, the agent's plan, judging a goal, ending a group,
+  renewing one with no new tools. The project's database holds that list and refuses any other decision made without
+  a passkey. The record marks each such decision as made with no passkey, and names its channel: the console or the
+  command line.
 - The Sentinel holds a separate key for each purpose. In Standard mode it runs in its own account, out of reach of
   everything in yours.
 - The record is append-only, hash-chained and signed, and checked every time a project starts.
@@ -38,7 +42,12 @@ exception approved by the project.
   separate account.
 - If you lose every passkey, you start each project's state afresh.
 - When an agent plans work from a goal, it reads the project, and so whatever the project holds can steer its plan.
-  You see the plan before it runs, unless the project is autonomous; either way each task runs only within the grant.
+  In an observe project you see the plan before it runs; otherwise it runs as planned. Either way each task runs only
+  within the grant.
+- Through the command line, AAS cannot tell you from another program running in your account. Such a program could do
+  routine work: start work written in `aas.yaml` or a goal, judge a goal, end or renew a group, all within the grant
+  you approved. It could not approve anything that needs the passkey. A start names its own budget, and no passkey
+  checks it; spending past a budget still needs your passkey.
 - An older release, genuinely signed, can still be installed on a machine that has never had AAS.
 
 ## Reporting a problem

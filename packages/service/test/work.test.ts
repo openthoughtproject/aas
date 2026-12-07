@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { AgentAdapter } from '@aas/harness';
 import type { ProjectFile } from '@aas/library';
 import { initProject, writeProject } from '@aas/library';
-import { addPasskey, approvePrice, pendingRequests } from '@aas/store';
+import { addPasskey, approvePrice, pendingRequests, request } from '@aas/store';
 import { money } from '@aas/core';
 import { readAgentSetup, startService, writeAgentSetup } from '../src/index.js';
 import { LocalHands } from '@aas/sentinel';
@@ -25,16 +25,20 @@ const approve = (db: DatabaseSync, request: string): void => {
   const h = (db.prepare('SELECT request_hash FROM approval_requests WHERE id = ?').get(request) as { request_hash: string }).request_hash;
   db.prepare("INSERT INTO approvals (request, request_hash, decision, decided_at, credential, sign_count, signature, assertion) VALUES (?, ?, 'approve', ?, 'pk', 1, '{}', '{}')").run(request, h, new Date().toISOString());
 };
-/** Approved prices for the stand-in models, so a start needs nothing more than its own approval. */
+/** Approved prices for the stand-in models, so a start needs nothing but the grant. */
 const priced = (db: DatabaseSync): void => {
   for (const model of ['scripted', 'm']) approvePrice(db, { model, inputPerMTok: money(0n, 'USD'), outputPerMTok: money(0n, 'USD') }, 'test', new Date().toISOString() as never);
 };
 const until = async (what: () => boolean, ms = 20_000): Promise<void> => {
   for (let i = 0; i < ms / 50 && !what(); i += 1) await new Promise((r) => setTimeout(r, 50));
 };
+/** The record's entries of one event, as written. */
+const entries = (db: DatabaseSync, event: string) => (db.prepare("SELECT body FROM audit_entries WHERE json_extract(body, '$.event') = ? ORDER BY seq").all(event) as { body: string }[]).map((r) => JSON.parse(r.body) as Record<string, unknown>);
+/** How the person decided a request without a passkey, if they did. */
+const byPerson = (db: DatabaseSync, id: string) => db.prepare('SELECT decision, channel FROM person_decisions WHERE request = ?').get(id);
 
 describe('work started from aas.yaml', () => {
-  it('runs a group you approved, task by task, as the boxed agent inside the sandbox, until its goal is met', { timeout: 60_000 }, async () => {
+  it('runs a group you started, task by task, as the boxed agent inside the sandbox, until its goal is met', { timeout: 60_000 }, async () => {
     const project = join(dir, 'tidy');
     mkdirSync(join(project, 'src'), { recursive: true });
     const p = initProject(project, { name: 'tidy', commitLibrary: true });
@@ -55,15 +59,20 @@ describe('work started from aas.yaml', () => {
       addPasskey(svc.db, { id: 'pk', publicKey: 'x', signCount: 0 }, new Date().toISOString() as never);
       priced(svc.db);
       const call = async (op: string, args: object = {}) => ask(svc.control, { id: '1', op, ...args });
-      // Nothing starts without a grant, a known group, and your approval.
-      // With no grant yet, a start brings the grant onto the same page.
-      const first = (await call('start', { group: 'tidy' })).data as { request: string; requests: string[] };
+      // Nothing starts without a grant and a known group. With no grant yet, a start brings the grant onto the same
+      // page, and both are approved with your passkey.
+      const first = (await call('start', { group: 'tidy' })).data as { request: string; requests: string[]; started: boolean };
       expect(first.requests).toEqual([expect.stringMatching(/^grant-/) as unknown, first.request]);
-      // Before any grant, the console shows no grant and both requests waiting, each with what its passkey signs.
-      const before = (await call('console-data')).data as { project: { grant: unknown; agent: { model: string } }; pending: { ask: string; requestHash: string }[]; groups: unknown[]; prices: { model: string; input: string }[] };
+      expect(first.started).toBe(false);
+      // Before any grant, the console shows no grant and both requests waiting, each with what its passkey signs: the
+      // start too, since it cannot run before the grant (answered alone, it is refused).
+      const before = (await call('console-data')).data as { project: { grant: unknown; agent: { model: string } }; pending: { ask: string; requestHash: string; passkey: boolean }[]; groups: unknown[]; prices: { model: string; input: string }[] };
       expect(before.project.grant).toBeNull();
       expect(before.project.agent.model).toBe('scripted');
-      expect(before.pending.map((x) => x.ask)).toEqual(['grant root', 'start']);
+      expect(before.pending.map((x) => [x.ask, x.passkey])).toEqual([['grant root', true], ['start', true]]);
+      expect(((await call('feed')).data as { pending: { passkey: boolean }[] }).pending.map((x) => x.passkey)).toEqual([true, true]);
+      expect(await call('answer', { request: first.request, decision: 'approve' })).toMatchObject({ ok: false, error: { code: 'needs_approval.human_required', message: expect.stringContaining('needs the project\'s grant or its model\'s price first') as unknown } });
+      expect(await call('answer', { request: first.requests[0], decision: 'approve' })).toMatchObject({ ok: false, error: { code: 'needs_approval.human_required', message: `This needs your passkey: aas approve ${String(first.requests[0])}` } });
       expect(before.pending[0]?.requestHash).toMatch(/^[0-9a-f]{64}$/);
       expect(before.groups).toEqual([]);
       expect(before.prices.map((x) => [x.model, x.input])).toEqual([['m', '0.00'], ['scripted', '0.00']]);
@@ -72,16 +81,19 @@ describe('work started from aas.yaml', () => {
       await until(() => svc.db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() !== undefined);
       expect(await call('start', { group: 'other' })).toMatchObject({ ok: false, error: { message: expect.stringContaining('aas.yaml has no group called other.') as unknown } });
       expect(await call('start')).toMatchObject({ ok: false, error: { message: 'Name a group from aas.yaml, or give a goal in quotes.' } });
-      const started = (await call('start', { group: 'tidy' })).data as { request: string; group: string };
-      expect(started.group).toBe('tidy-1');
-      const view = pendingRequests(svc.db).find((r) => r.id === started.request)?.view ?? '';
+      // With the grant in place, the start waiting from before is decided at once, as yours, with no passkey: through
+      // the control socket, so its channel is the command line's, whatever the request claims.
+      const started = (await call('start', { group: 'tidy', channel: 'console' })).data as { request: string; group: string; requests: string[]; started: boolean };
+      expect(started).toMatchObject({ request: first.request, group: 'tidy-1', requests: [first.request], started: true });
+      const view = request(svc.db, started.request)?.request.view ?? '';
       expect(view).toContain('Start the group tidy as tidy-1: Tidy the code');
       expect(view).toContain('Budget: 5.00 USD. Agent: opencode, model scripted.');
       expect(view).toContain('- two: Write the second note (for done)');
-      expect(svc.db.prepare('SELECT COUNT(*) AS n FROM task_groups').get()).toEqual({ n: 0 });
-      approve(svc.db, started.request);
+      expect(byPerson(svc.db, started.request)).toEqual({ decision: 'approve', channel: 'cli' });
+      expect(svc.db.prepare('SELECT 1 FROM approvals WHERE request = ?').get(started.request)).toBeUndefined();
+      expect(entries(svc.db, 'approval.decided').find((e) => e.request === started.request)).toMatchObject({ decision: 'approve', passkey: false, channel: 'cli' });
 
-      // Approved: the group is awarded within the grant, and its tasks run one after another.
+      // Started: the group is awarded within the grant, and its tasks run one after another.
       await until(() => existsSync(join(project, 'src', 'two.txt')));
       expect(readFileSync(join(project, 'src', 'one.txt'), 'utf8')).toBe('1\n');
       expect(readFileSync(join(project, 'src', 'two.txt'), 'utf8')).toBe('2\n');
@@ -93,7 +105,7 @@ describe('work started from aas.yaml', () => {
       expect(svc.consoleDiff(shownAttempt?.id ?? '', 'src/one.txt')).toEqual({ before: null, after: '1\n' });
       expect(svc.consoleDiff(shownAttempt?.id ?? '', 'src/none.txt')).toEqual({ before: null, after: null });
       expect(existsSync('/etc/aas-escape')).toBe(false);
-      // The check passes; with no Laya to agree, you are asked to judge it, and approving it finishes the group.
+      // The check passes; with no Laya to agree, you are asked to judge it, and judging it met finishes the group.
       await until(() => svc.db.prepare("SELECT 1 FROM approval_requests WHERE json_extract(body, '$.subject.ask') = 'judge'").get() !== undefined);
       const judge = svc.db.prepare("SELECT id FROM approval_requests WHERE json_extract(body, '$.subject.ask') = 'judge'").get() as { id: string };
       // The console: the goal's check, and the judgement waiting, tied to its group.
@@ -110,14 +122,18 @@ describe('work started from aas.yaml', () => {
       expect(((await waiting()).data as { waiting: { laya: unknown }[] }).waiting[0]?.laya).toEqual({ build: 'laya-x', opinion: 'unsure' });
       judged('j2', 0, 874_000, '2026-01-02T00:00:00.000Z');
       expect(((await waiting()).data as { waiting: { laya: unknown }[] }).waiting[0]?.laya).toEqual({ build: 'laya-x', opinion: 'met', percent: 87 });
-      approve(svc.db, judge.id);
+      // Judged with no passkey, by the start of its id; only a goal's judgement is answered as one.
+      expect(await call('answer', { request: started.request, decision: 'approve', ask: 'judge' })).toMatchObject({ ok: false, error: { message: expect.stringContaining('Nothing waiting starts with') as unknown } });
+      expect(await call('answer', { request: judge.id, decision: 'maybe' })).toMatchObject({ ok: false, error: { message: 'Name the request, and approve or deny it.' } });
+      expect((await call('answer', { request: judge.id.slice(0, 12), decision: 'approve', ask: 'judge' })).data).toEqual({ request: judge.id, decided: 'approve' });
+      expect(byPerson(svc.db, judge.id)).toEqual({ decision: 'approve', channel: 'cli' });
       await until(() => (svc.db.prepare("SELECT state FROM task_groups WHERE id = 'tidy-1'").get() as { state: string } | undefined)?.state === 'succeeded');
       expect(svc.db.prepare("SELECT state FROM task_groups WHERE id = 'tidy-1'").get()).toEqual({ state: 'succeeded' });
       expect(svc.db.prepare("SELECT id, state FROM tasks WHERE group_id = 'tidy-1' AND id NOT LIKE 'check-%' ORDER BY id").all()).toEqual([{ id: 'tidy-1.one', state: 'succeeded' }, { id: 'tidy-1.two', state: 'succeeded' }]);
       const events = (svc.db.prepare('SELECT body FROM audit_entries ORDER BY seq').all() as { body: string }[]).map((r) => (JSON.parse(r.body) as { event: string }).event);
       expect(events).toEqual(expect.arrayContaining(['group.started', 'group.created', 'task.created', 'attempt.opened']));
-      // A second run is its own group; the first one's supervisor is let go once it has finished.
-      expect(((await call('start', { group: 'tidy' })).data as { group: string }).group).toBe('tidy-2');
+      // A second run is its own group, started at once; the first one's supervisor is let go once it has finished.
+      expect((await call('start', { group: 'tidy' })).data).toMatchObject({ group: 'tidy-2', started: true });
       await new Promise((r) => setTimeout(r, 1500));
     } finally {
       await svc.close();
@@ -164,14 +180,12 @@ describe('work started from aas.yaml', () => {
       expect(g?.tasks[0]?.attempts.map((a) => a.outcome)).toEqual(['failed_retryable', 'failed_retryable', 'failed_retryable']);
       expect(seen.record[0]?.event).toEqual(expect.any(String));
       expect(svc.db.prepare("SELECT id, state FROM tasks WHERE group_id = 'try-1' ORDER BY id").all()).toEqual([{ id: 'try-1.one', state: 'failed' }, { id: 'try-1.two', state: 'proposed' }]);
-      // And the group can be started again at once.
-      expect(((await call('start', { group: 'try' })).data as { group: string }).group).toBe('try-2');
+      // And the group can be started again, at once, with no passkey.
+      expect((await call('start', { group: 'try' })).data).toMatchObject({ group: 'try-2', started: true });
       // Stopping a group needs no passkey, refuses one that has ended or does not exist, and stops it at once.
       expect(await call('stop-group', { group: 'try-1' })).toMatchObject({ ok: false, error: { message: 'That group has already ended.' } });
       expect(await call('stop-group', { group: 'nope' })).toMatchObject({ ok: false, error: { message: 'There is no such group.' } });
       expect(await call('stop-group', {})).toMatchObject({ ok: false });
-      const second = svc.db.prepare("SELECT id FROM approval_requests WHERE id LIKE 'start-try-%' AND id NOT IN (SELECT request FROM approvals)").get() as { id: string };
-      approve(svc.db, second.id);
       await until(() => (svc.db.prepare("SELECT state FROM task_groups WHERE id = 'try-2'").get() as { state: string } | undefined) !== undefined);
       expect((await call('stop-group', { group: 'try-2' })).data).toEqual({ stopped: 'try-2' });
       expect(svc.db.prepare("SELECT how, reason FROM group_endings WHERE group_id = 'try-2'").get()).toEqual({ how: 'reaped', reason: 'stopped_by_human' });
@@ -181,11 +195,12 @@ describe('work started from aas.yaml', () => {
   });
 
   it('says what it would start, and gives up on a task whose agent is not set up, within the cap', { timeout: 60_000 }, async () => {
+    // A model priced only on this release's list: the start waits for your approval of its price, on one page.
     const project = join(dir, 'watch');
     mkdirSync(join(project, 'src'), { recursive: true });
     const p = initProject(project, { name: 'watch', commitLibrary: true });
     const group = (agent: string): ProjectFile => ({
-      ...p, agent: { name: agent as 'codex', model: 'm' },
+      ...p, agent: { name: agent as 'codex', model: 'gpt-5.6-luna' },
       groups: [{ id: 'watch', purpose: 'Keep an eye on it', completion: 'standing', hours: 1, budget: '1 USD',
         goals: [{ id: 'seen', statement: 'It was looked at' }], tasks: [{ id: 'look', purpose: 'Look at it', criteria: ['seen'] }] }],
     });
@@ -199,18 +214,29 @@ describe('work started from aas.yaml', () => {
       await until(() => svc.db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() !== undefined);
       // aas.yaml names no agent yet.
       expect(await call('start', { group: 'watch' })).toMatchObject({ ok: false, error: { message: expect.stringContaining('names no agent') as unknown } });
+      // codex is not set up on this machine: starting is refused, with the fix.
+      writeFileSync(join(project, 'aas.yaml'), writeProject(group('codex')));
+      expect(await call('start', { group: 'watch' })).toMatchObject({ ok: false, error: { message: 'The agent codex is not set up on this machine: connect it in the console’s setup (aas open), then start the work again.' } });
+      const install = join(dir, 'watch-agent');
+      mkdirSync(join(install, 'bin'), { recursive: true });
+      writeFileSync(join(install, 'bin', 'codex'), '#!/bin/sh\n', { mode: 0o755 });
+      writeAgentSetup(join(dir, 'watch-keys'), 'codex', join(install, 'bin', 'codex'), 'https://api.example.com/v1', 'sk-never-seen');
       // A group too long to show whole is refused, never shown cut short.
       const long = group('codex');
       writeFileSync(join(project, 'aas.yaml'), writeProject({ ...long, groups: [{ ...(long.groups ?? [])[0] as NonNullable<ProjectFile['groups']>[number], tasks: Array.from({ length: 60 }, (_, i) => ({ id: `t${String(i)}`, purpose: 'Look', criteria: ['seen'] })) }] }));
       expect(await call('start', { group: 'watch' })).toMatchObject({ ok: false, error: { message: expect.stringContaining('too long to show you whole') as unknown } });
       writeFileSync(join(project, 'aas.yaml'), writeProject(group('codex')));
-      const started = (await call('start', { group: 'watch' })).data as { request: string };
+      const started = (await call('start', { group: 'watch' })).data as { request: string; requests: string[]; started: boolean };
+      expect(started.started).toBe(false);
+      expect(started.requests).toEqual([expect.stringMatching(/^price-/) as unknown, started.request]);
+      // Set up when asked, and its setup gone by the time the work runs (removed, or the machine's state started afresh).
+      rmSync(join(dir, 'watch-keys', 'agents', 'codex.json'));
       const view = pendingRequests(svc.db).find((r) => r.id === started.request)?.view ?? '';
       expect(view).toContain('Start the standing group watch as watch-1: Keep an eye on it');
-      expect(view).toContain('Lease: 1 hour. Budget: 1 USD. Agent: codex, model m.');
+      expect(view).toContain('Lease: 1 hour. Budget: 1 USD. Agent: codex, model gpt-5.6-luna.');
       expect(view).toContain('- seen: It was looked at (you judge it)');
-      approve(svc.db, started.request);
-      // codex is not set up on this machine: each attempt fails to start, and after three the task fails.
+      for (const id of started.requests) approve(svc.db, id);
+      // Each attempt fails to start, says why, and after three the task fails.
       await until(() => (svc.db.prepare("SELECT state FROM tasks WHERE id = 'watch-1.look'").get() as { state: string } | undefined)?.state === 'failed');
       expect(svc.db.prepare("SELECT COUNT(*) AS n FROM attempts WHERE task = 'watch-1.look'").get()).toEqual({ n: 3 });
       const why = (svc.db.prepare('SELECT body FROM audit_entries ORDER BY seq').all() as { body: string }[]).map((r) => JSON.parse(r.body) as { event: string; why?: string }).filter((e) => e.event === 'attempt.not_started').map((e) => e.why);
@@ -220,12 +246,12 @@ describe('work started from aas.yaml', () => {
     }
   });
 
-  it('has the agent plan the work for a goal, reading only, and runs the plan once you approve it', { timeout: 180_000 }, async () => {
+  it('has the agent plan the work for a goal, reading only, and runs its plan: at once, or once you answer it at observe', { timeout: 180_000 }, async () => {
     // The stand-in plans when told to (writing its plan where it is told), and otherwise does its task.
     const planner = (plan: string): AgentAdapter => ({ name: 'stand-in', api: 'openai-chat', installRoots: () => [], configure: (setup) => ({
       args: ['-c', `case "$AAS_PROMPT" in *"Plan the work"*) echo touched > src/planner.txt 2>/dev/null; case '${plan}' in '') : ;; FAIL) exit 1 ;; ONCE) case "$AAS_PROMPT" in *"was refused, because the plan has no list"*) printf '%s' '{"tasks":[{"id":"only","purpose":"Write the First note"}]}' > "$TMPDIR/aas-plan.json" ;; *) printf '%s' '{"tasks":[]}' > "$TMPDIR/aas-plan.json" ;; esac ;; LINK) ln -s /etc/hosts "$TMPDIR/aas-plan.json" ;; DIR) mkdir "$TMPDIR/aas-plan.json" ;; HARD) printf x > "$TMPDIR/other" && ln "$TMPDIR/other" "$TMPDIR/aas-plan.json" ;; *) printf '%s' '${plan}' > "$TMPDIR/aas-plan.json" ;; esac ;; *First*) echo 1 > src/first.txt ;; *) echo 2 > src/second.txt ;; esac; exit 0`],
       env: { AAS_PROMPT: setup.prompt } }) });
-    const setUp = async (name: string, plan: string, autonomy: 'supervised' | 'autonomous' = 'supervised', remote = false) => {
+    const setUp = async (name: string, plan: string, autonomy: 'observe' | 'supervised' | 'autonomous' = 'supervised', remote = false) => {
       const project = join(dir, name);
       mkdirSync(join(project, 'src'), { recursive: true });
       const p = initProject(project, { name, commitLibrary: true });
@@ -240,52 +266,73 @@ describe('work started from aas.yaml', () => {
       await until(() => svc.db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() !== undefined);
       return { project, svc, call };
     };
+    /** Starts the goal, which needs no passkey once the grant and the price are in place. */
+    const begin = async (call: (op: string, args?: object) => Promise<Record<string, unknown>>, args: object = {}) => {
+      const started = (await call('start', { group: 'Write two notes', ...args })).data as { request: string; group: string; started: boolean };
+      expect(started.started).toBe(true);
+      return started;
+    };
     const state = (svc: { db: DatabaseSync }, group: string) => (svc.db.prepare('SELECT state FROM task_groups WHERE id = ?').get(group) as { state: string } | undefined)?.state;
     // The second task's name sorts before the first's: the plan's order is kept, not the names'.
     const good = '{"tasks":[{"id":"first","purpose":"Write the First note"},{"id":"after","purpose":"Write the second note"}]}';
-    const a = await setUp('goal-a', good);
+    // At observe the person sees each step: the plan is put to them, and answered with no passkey.
+    const a = await setUp('goal-a', good, 'observe');
     try {
       // A single unknown word is not a goal; a sentence is. Its hours and budget are checked.
       expect(await a.call('start', { group: 'tidy' })).toMatchObject({ ok: false, error: { message: expect.stringContaining('give a goal as a sentence') as unknown } });
       expect(await a.call('start', { group: 'Write two notes', hours: 0 })).toMatchObject({ ok: false, error: { message: 'Hours are a whole number, 1 to 720.' } });
       expect(await a.call('start', { group: 'Write two notes', budget: 5 })).toMatchObject({ ok: false, error: { message: expect.stringContaining('amount and a currency') as unknown } });
       expect(await a.call('start', { group: 'Write\u0007 two notes' })).toMatchObject({ ok: false, error: { message: expect.stringContaining('plain sentence') as unknown } });
-      const started = (await a.call('start', { group: 'Write two notes', hours: 3, budget: '2.50 USD' })).data as { request: string; group: string };
+      const started = await begin(a.call, { hours: 3, budget: '2.50 USD' });
       expect(started.group).toBe('goal-1');
-      const view = pendingRequests(a.svc.db).find((r) => r.id === started.request)?.view ?? '';
+      const view = request(a.svc.db, started.request)?.request.view ?? '';
       expect(view).toContain('Have opencode plan and do the work for this goal, as goal-1: Write two notes');
       expect(view).toContain('Deadline: 3 hours. Budget: 2.50 USD.');
-      approve(a.svc.db, started.request);
       // It plans, reading only: its write into the project is refused. Its plan is put to you before anything runs.
       await until(() => pendingRequests(a.svc.db).some((r) => r.id === 'run-plan-goal-1'));
       expect(existsSync(join(a.project, 'src', 'planner.txt'))).toBe(false);
       expect(pendingRequests(a.svc.db).find((r) => r.id === 'run-plan-goal-1')?.view).toBe('Run the plan the agent proposed for goal-1?\n- first: Write the First note\n- after: Write the second note');
       expect(existsSync(join(a.project, 'src', 'first.txt'))).toBe(false);
-      approve(a.svc.db, 'run-plan-goal-1');
+      // The feed says it needs no passkey; it is answered so.
+      expect(((await a.call('feed')).data as { pending: { id: string; passkey: boolean }[] }).pending).toEqual([expect.objectContaining({ id: 'run-plan-goal-1', passkey: false })]);
+      expect((await a.call('answer', { request: 'run-plan-goal-1', decision: 'approve' })).data).toEqual({ request: 'run-plan-goal-1', decided: 'approve' });
+      expect(byPerson(a.svc.db, 'run-plan-goal-1')).toEqual({ decision: 'approve', channel: 'cli' });
       await until(() => existsSync(join(a.project, 'src', 'second.txt')));
       expect(readFileSync(join(a.project, 'src', 'first.txt'), 'utf8')).toBe('1\n');
       const opened = (a.svc.db.prepare("SELECT json_extract(body, '$.task') AS t FROM audit_entries WHERE json_extract(body, '$.event') = 'attempt.opened' AND json_extract(body, '$.task') LIKE 'goal-1.%' ORDER BY seq").all() as { t: string }[]).map((r) => r.t);
       expect(opened).toEqual(['goal-1.first', 'goal-1.after']);
-      // The goal is yours to judge; then the group has succeeded.
+      // The goal is yours to judge, with your passkey if you like; then the group has succeeded.
       await until(() => a.svc.db.prepare("SELECT 1 FROM approval_requests WHERE json_extract(body, '$.subject.ask') = 'judge'").get() !== undefined);
       approve(a.svc.db, (a.svc.db.prepare("SELECT id FROM approval_requests WHERE json_extract(body, '$.subject.ask') = 'judge'").get() as { id: string }).id);
       await until(() => state(a.svc, 'goal-1') === 'succeeded');
       expect(state(a.svc, 'goal-1')).toBe('succeeded');
       // Denied, a plan ends its group with nothing run.
-      const again = (await a.call('start', { group: 'Write two notes' })).data as { request: string };
-      approve(a.svc.db, again.request);
+      await begin(a.call);
       await until(() => pendingRequests(a.svc.db).some((r) => r.id === 'run-plan-goal-2'));
-      const h = (a.svc.db.prepare('SELECT request_hash FROM approval_requests WHERE id = ?').get('run-plan-goal-2') as { request_hash: string }).request_hash;
-      a.svc.db.prepare("INSERT INTO approvals (request, request_hash, decision, decided_at, credential, sign_count, signature, assertion) VALUES ('run-plan-goal-2', ?, 'deny', ?, 'pk', 1, '{}', '{}')").run(h, new Date().toISOString());
+      expect((await a.call('answer', { request: 'run-plan-goal-2', decision: 'deny' })).data).toEqual({ request: 'run-plan-goal-2', decided: 'deny' });
       await until(() => state(a.svc, 'goal-2') === 'ended');
       expect(state(a.svc, 'goal-2')).toBe('ended');
+      expect(a.svc.db.prepare("SELECT how, reason FROM group_endings WHERE group_id = 'goal-2'").get()).toEqual({ how: 'ended', reason: 'stopped_by_human' });
     } finally {
       await a.svc.close();
     }
-    // Where the attempts' folders are the hands' (Standard mode), the plan is read through them.
-    const r = await setUp('goal-r', good, 'supervised', true);
+    // Supervised: the person started the work, so its plan runs at once, with no request, recorded as taken without
+    // a passkey.
+    const sup = await setUp('goal-s', good);
     try {
-      approve(r.svc.db, ((await r.call('start', { group: 'Write two notes' })).data as { request: string }).request);
+      await begin(sup.call);
+      await until(() => existsSync(join(sup.project, 'src', 'second.txt')));
+      expect(readFileSync(join(sup.project, 'src', 'first.txt'), 'utf8')).toBe('1\n');
+      expect(sup.svc.db.prepare("SELECT 1 FROM approval_requests WHERE json_extract(body, '$.subject.ask') = 'run plan'").get()).toBeUndefined();
+      expect(entries(sup.svc.db, 'plan.accepted')).toEqual([{ event: 'plan.accepted', group: 'goal-1', passkey: false }]);
+      expect((sup.svc.db.prepare("SELECT id FROM tasks WHERE group_id = 'goal-1' AND id NOT LIKE 'plan-%' AND id NOT LIKE 'check-%' ORDER BY rowid").all() as { id: string }[]).map((t) => t.id)).toEqual(['goal-1.first', 'goal-1.after']);
+    } finally {
+      await sup.svc.close();
+    }
+    // Where the attempts' folders are the hands' (Standard mode), the plan is read through them.
+    const r = await setUp('goal-r', good, 'observe', true);
+    try {
+      await begin(r.call);
       await until(() => pendingRequests(r.svc.db).some((x) => x.id === 'run-plan-goal-1'));
       expect(pendingRequests(r.svc.db).find((x) => x.id === 'run-plan-goal-1')?.view).toContain('- after: Write the second note');
     } finally {
@@ -294,7 +341,7 @@ describe('work started from aas.yaml', () => {
     for (const [name, plan, why] of [['goal-rn', '', 'wrote no plan'], ['goal-rb', `{"tasks":[{"id":"a","purpose":"${'x'.repeat(40_000)}"}]}`, 'over 32 KiB']] as const) {
       const b = await setUp(name, plan, 'supervised', true);
       try {
-        approve(b.svc.db, ((await b.call('start', { group: 'Write two notes' })).data as { request: string }).request);
+        await begin(b.call);
         await until(() => state(b.svc, 'goal-1') === 'failed');
         const refused = (b.svc.db.prepare('SELECT body FROM audit_entries ORDER BY seq').all() as { body: string }[]).map((x) => JSON.parse(x.body) as { event: string; why?: string }).find((e) => e.event === 'plan.refused');
         expect(refused?.why).toContain(why);
@@ -302,16 +349,18 @@ describe('work started from aas.yaml', () => {
         await b.svc.close();
       }
     }
-    // A refused plan is planned once more, told why; the second plan is put to you as any plan is.
-    const o = await setUp('goal-once', 'ONCE');
+    // A refused plan is planned once more, told why; the second plan is put to you as any plan is, at observe.
+    const o = await setUp('goal-once', 'ONCE', 'observe');
     try {
-      approve(o.svc.db, ((await o.call('start', { group: 'Write two notes' })).data as { request: string }).request);
+      await begin(o.call);
       await until(() => pendingRequests(o.svc.db).some((x) => x.id === 'run-plan-goal-1'));
       expect(pendingRequests(o.svc.db).find((x) => x.id === 'run-plan-goal-1')?.view).toBe('Run the plan the agent proposed for goal-1?\n- only: Write the First note');
       const events = (o.svc.db.prepare('SELECT body FROM audit_entries ORDER BY seq').all() as { body: string }[]).map((x) => JSON.parse(x.body) as { event: string; why?: string; again?: boolean }).filter((e) => e.event === 'plan.refused');
       expect(events).toEqual([expect.objectContaining({ why: 'the plan has no list of 1 to 16 tasks', again: true })]);
       expect((o.svc.db.prepare("SELECT id FROM tasks WHERE id LIKE 'plan-%' ORDER BY rowid").all() as { id: string }[]).map((t) => t.id)).toEqual(['plan-goal-1', 'plan-goal-1.again']);
+      // A plan may still be approved with a passkey; once it is, the person cannot decide it again.
       approve(o.svc.db, 'run-plan-goal-1');
+      expect(await o.call('answer', { request: 'run-plan-goal-1', decision: 'deny' })).toMatchObject({ ok: false, error: { message: 'Nothing waiting starts with run-plan-goal-1.' } });
       await until(() => existsSync(join(o.project, 'src', 'first.txt')));
     } finally {
       await o.svc.close();
@@ -320,7 +369,7 @@ describe('work started from aas.yaml', () => {
     for (const [name, plan, why] of [['goal-b', '{"tasks":[]}', 'no list of 1 to 16 tasks'], ['goal-c', 'not json', 'not one strict JSON object'], ['goal-d', '{"tasks":[{"id":"A B","purpose":"x"}]}', 'short plain name'], ['goal-e', '{"tasks":[{"id":"a","purpose":""}]}', 'no plain purpose'], ['goal-l', `{"tasks":[{"id":"a","purpose":"${'x'.repeat(281)}"}]}`, 'at most 280 characters'], ['goal-m', `{"tasks":[{"id":"a","purpose":"${'x'.repeat(40_000)}"}]}`, 'over 32 KiB'], ['goal-f', '', 'wrote no plan'], ['goal-g', 'LINK', 'not a plain file'], ['goal-i', 'DIR', 'not a plain file'], ['goal-j', 'HARD', 'not a plain file'], ['goal-h', 'FAIL', '']] as const) {
       const b = await setUp(name, plan);
       try {
-        approve(b.svc.db, ((await b.call('start', { group: 'Write two notes' })).data as { request: string }).request);
+        await begin(b.call);
         await until(() => state(b.svc, 'goal-1') === 'failed');
         expect(state(b.svc, 'goal-1')).toBe('failed');
         const refused = (b.svc.db.prepare('SELECT body FROM audit_entries ORDER BY seq').all() as { body: string }[]).map((r) => JSON.parse(r.body) as { event: string; why?: string; again?: boolean }).filter((e) => e.event === 'plan.refused');
@@ -347,10 +396,11 @@ describe('work started from aas.yaml', () => {
       priced(svc.db);
       approve(svc.db, ((await ask(svc.control, { id: '1', op: 'grant' })).data as { request: string }).request);
       await until(() => svc.db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() !== undefined);
-      approve(svc.db, ((await ask(svc.control, { id: '2', op: 'start', group: 'Write it down' })).data as { request: string }).request);
+      expect((await ask(svc.control, { id: '2', op: 'start', group: 'Write it down' })).data).toMatchObject({ started: true });
       await until(() => existsSync(join(project, 'src', 'only.txt')));
       expect(readFileSync(join(project, 'src', 'only.txt'), 'utf8')).toBe('done\n');
       expect(pendingRequests(svc.db).some((r) => r.id === 'run-plan-goal-1')).toBe(false);
+      expect(entries(svc.db, 'plan.accepted')).toEqual([{ event: 'plan.accepted', group: 'goal-1', passkey: false }]);
     } finally {
       await svc.close();
     }
@@ -378,6 +428,13 @@ describe('work started from aas.yaml', () => {
     expect(() => writeAgentSetup(keys, 'codex', join(install, 'missing'), 'https://x.example', 'sk-test-key')).toThrow('absolute path that exists');
     expect(() => writeAgentSetup(keys, 'codex', join(install, 'bin', 'plain'), 'https://x.example', 'sk-test-key')).toThrow('can be run');
     expect(() => writeAgentSetup(keys, 'codex', join(install, 'bin'), 'https://x.example', 'sk-test-key')).toThrow('can be run');
+    // Checked in the person's account (Standard mode): the answer is taken, and its install folder still judged here.
+    const elsewhere = '/Users/someone/.local/share/claude/versions/2.1/claude';
+    expect(writeAgentSetup(keys, 'claude-code', '/Users/someone/.local/bin/claude', 'https://api.anthropic.com/v1', 'sk-ant-test-key', [], 'claude-sonnet-5-5', { real: elsewhere, runnable: true })).toEqual({ installRoot: '/Users/someone/.local/share/claude/versions' });
+    expect(readAgentSetup(keys, 'claude-code')?.binary).toBe(elsewhere);
+    expect(() => writeAgentSetup(keys, 'claude-code', '/Users/someone/.local/bin/claude', 'https://api.anthropic.com/v1', 'sk-ant-test-key', [], undefined, { real: elsewhere, runnable: false })).toThrow('can be run');
+    expect(() => writeAgentSetup(keys, 'claude-code', '/Users/someone/.local/bin/claude', 'https://api.anthropic.com/v1', 'sk-ant-test-key', [], undefined, { real: 'relative/claude', runnable: true })).toThrow('can be run');
+    expect(() => writeAgentSetup(keys, 'claude-code', '/Users/x/claude', 'https://api.anthropic.com/v1', 'sk-ant-test-key', [], undefined, { real: '/Users/x/claude', runnable: true })).toThrow('install folder');
     // Its install folder must not hold the root, the home folder or the Sentinel's own files.
     // macOS's /bin/sh is installed at the root (/bin), Linux's in /usr.
     if (process.platform === 'darwin') expect(() => writeAgentSetup(keys, 'codex', '/bin/sh', 'https://x.example', 'sk-test-key')).toThrow('install the agent in a folder of its own');

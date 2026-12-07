@@ -6,6 +6,7 @@ export const SKIP: Readonly<Record<string, string>>;
 export function tar(entries: readonly Entry[]): Buffer;
 export function filesUnder(dir: string, prefix: string): Entry[];
 export function shipped(root?: string): Map<string, string>;
+export function bundled(root?: string): Map<string, string>;
 export function launcher(entry: string): Buffer;
 export function sign(text: string, key: string): string;
 export function installer(publicKey: string, root?: string): string;
@@ -18,7 +19,7 @@ export function build(o: {
   runtime?: string; platform?: string; arch?: string; root?: string; trust?: 'release' | 'development';
 }): { file: string; sums: string; entries: string[] };
 export function releaseTrust(trustJs: string, trust: 'release' | 'development'): string;
-export function sbom(o: { version: string; root?: string; runtime: string; helper: string }): string;
+export function sbom(o: { version: string; root?: string; runtime: string; helper: string; cargoHome?: string }): string;
 export function main(argv: readonly string[], io: Io, nodeVersion?: string): number;
 export const ALLOWED_LICENCES: readonly string[];
 export const LICENCE_TEXT: Readonly<Record<string, string>>;

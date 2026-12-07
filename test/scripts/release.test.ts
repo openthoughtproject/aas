@@ -1,11 +1,11 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { LAYA_BUNDLE, LAYA_FILES, NODE_VERSION, SHIP, SKIP, build, filesUnder, stray, installer, main, notices, releaseTrust, sbom, shipped, sign, tar, writeBundle, writeRelease, type Entry } from '../../scripts/release.mjs';
+import { LAYA_BUNDLE, LAYA_FILES, NODE_VERSION, SHIP, SKIP, build, bundled, filesUnder, stray, installer, main, notices, releaseTrust, sbom, shipped, sign, tar, writeBundle, writeRelease, type Entry } from '../../scripts/release.mjs';
 import { Laya } from '@aas/decisions';
 import { softwareAuthenticator } from '../support/authenticator.js';
 import { VERSION } from '../../packages/cli/src/version.js';
@@ -468,7 +468,7 @@ describe('the Laya bundle', () => {
 });
 
 describe('the login service', () => {
-  it('runs the Sentinel as a login service when asked, restarts it on upgrade, and removes it on uninstall', () => {
+  it('runs the Sentinel as a login service when asked, restarts it on upgrade, and removes it on uninstall', async () => {
     // Stand-ins for launchctl and systemctl that record what they were asked, so the machine's own are not touched.
     const home = fresh('home');
     const tools = fresh('tools');
@@ -499,10 +499,18 @@ describe('the login service', () => {
     expect(install(plain.out, plain.archive, [], env).status).toBe(0);
     expect([existsSync(plist), existsSync(unit), calls()]).toEqual([false, false, '']);
 
+    // A node the earlier version left running (its service gone, it still held the cluster's lead): stopped by the
+    // upgrade, by its path; a process of anything else is not.
+    const stray = spawn(process.execPath, ['-e', 'setInterval(() => undefined, 1000)', `${prefix}/versions/1.0.0/node_modules/@aas/service/dist/bin.js`, '--node'], { stdio: 'ignore' });
+    const other = spawn(process.execPath, ['-e', 'setInterval(() => undefined, 1000)', `${prefix}/versions/1.0.0/node_modules/@aas/service/dist/agent-host-bin.js`], { stdio: 'ignore' });
+    const strayGone = new Promise((resolve) => { stray.on('exit', resolve); });
     const s = small('1.1.0');
     const r = install(s.out, s.archive, ['--service'], env);
     expect(r.status, r.err).toBe(0);
     expect(r.out).toContain('the Sentinel runs as a login service for you');
+    await strayGone;
+    expect(other.exitCode).toBeNull();
+    other.kill();
     const text = readFileSync(file, 'utf8');
     if (process.platform === 'darwin') {
       expect(text).toContain(`<array><string>${prefix}/current/bin/aas-sentinel</string></array>`);
@@ -696,6 +704,55 @@ describe("the builder's parts", () => {
     writeFileSync(join(cargoHome, 'registry', 'src', 'index', 'libc-0.2.1', 'LICENSE-MIT'), 'MIT text');
     expect(notices({ root: tree(crate), runtime, cargoHome })).toContain('## libc 0.2.1\n\nLicence: MIT OR Apache-2.0');
     expect(() => notices({ root: tree(ok), runtime: join(tree({ 'bin/node': '' }), 'bin', 'node'), cargoHome })).toThrow(/Node\.js v[\d.]+ has no licence text/);
+  });
+
+  it('ships the console as its built page alone, and carries the licence of everything compiled into it', () => {
+    // The real tree: the console ships, its libraries do not, and each is in the notices and the SBOM.
+    expect(shipped().has('@aas/console')).toBe(true);
+    for (const n of ['react', 'react-dom', 'radix-ui', 'lucide-react', '@tanstack/react-query']) expect(shipped().has(n), n).toBe(false);
+    const inside = bundled();
+    for (const n of ['react', 'react-dom', 'radix-ui', 'tailwindcss', 'tw-animate-css', '@fontsource-variable/geist']) expect(inside.has(n), n).toBe(true);
+    const text = notices();
+    for (const n of ['react', 'radix-ui', 'tailwindcss', '@fontsource-variable/geist', 'react-remove-scroll-bar']) expect(text).toContain(`## ${n} `);
+    expect(text).toContain('Licence: OFL-1.1');
+    expect(text).toContain('never sold by itself');
+    const bom = JSON.parse(sbom({ version: VERSION, runtime: process.execPath, helper })) as { components: { name: string; properties?: { name: string; value: string }[] }[] };
+    expect(bom.components.find((c) => c.name === 'react')?.properties).toEqual([{ name: 'aas:bundled-in', value: '@aas/console' }]);
+
+    // A made-up tree: a bundle's libraries need licence texts and lockfile hashes like anything shipped.
+    const files = (f: Record<string, string>) => {
+      const root = fresh('bundle');
+      for (const [p, body] of Object.entries(f)) {
+        mkdirSync(dirname(join(root, p)), { recursive: true });
+        writeFileSync(join(root, p), body);
+      }
+      symlinkSync(join(root, 'packages', 'console'), join(root, 'packages', 'service', 'node_modules', '@aas', 'console'));
+      return root;
+    };
+    const tree = {
+      'packages/cli/package.json': JSON.stringify({ name: '@aas/cli', version: '1.0.0', license: 'Apache-2.0' }),
+      'packages/service/package.json': JSON.stringify({ name: '@aas/service', version: '1.0.0', license: 'Apache-2.0', dependencies: { '@aas/console': 'workspace:*' } }),
+      'packages/service/node_modules/@aas/.keep': '',
+      'packages/console/package.json': JSON.stringify({ name: '@aas/console', version: '1.0.0', license: 'Apache-2.0', aas: { bundle: true, css: ['styler'] }, dependencies: { lib: '1.0.0' } }),
+      'packages/console/node_modules/lib/package.json': JSON.stringify({ name: 'lib', version: '1.0.0', license: 'MIT', dependencies: { inner: '1.0.0' } }),
+      'packages/console/node_modules/lib/LICENSE': 'lib licence',
+      'packages/console/node_modules/inner/package.json': JSON.stringify({ name: 'inner', version: '2.0.0', license: 'ISC' }),
+      'packages/console/node_modules/inner/LICENSE': 'inner licence',
+      'packages/console/node_modules/styler/package.json': JSON.stringify({ name: 'styler', version: '3.0.0', license: 'MIT' }),
+      'packages/console/node_modules/styler/LICENSE': 'styler licence',
+      'Cargo.lock': 'version = 4\n',
+    };
+    const root = files(tree);
+    expect([...shipped(root).keys()].sort()).toEqual(['@aas/cli', '@aas/console', '@aas/service']);
+    expect([...bundled(root).keys()].sort()).toEqual(['inner', 'lib', 'styler']);
+    const said = notices({ root, runtime: process.execPath, cargoHome: fresh('cargo') });
+    for (const t of ['## lib 1.0.0', '## inner 2.0.0', '## styler 3.0.0', 'inner licence']) expect(said).toContain(t);
+    writeFileSync(join(root, 'pnpm-lock.yaml'), 'packages:\n');
+    expect(() => sbom({ version: '1.0.0', root, runtime: process.execPath, helper, cargoHome: fresh('cargo') })).toThrow('inner 2.0.0 has no integrity hash in pnpm-lock.yaml.');
+    const hash = (n: string, v: string) => `  ${n}@${v}:\n    resolution: {integrity: sha512-${Buffer.from(n).toString('base64')}}\n`;
+    writeFileSync(join(root, 'pnpm-lock.yaml'), `packages:\n\n${hash('inner', '2.0.0')}\n${hash('lib', '1.0.0')}\n${hash('styler', '3.0.0')}`);
+    const made = JSON.parse(sbom({ version: '1.0.0', root, runtime: process.execPath, helper, cargoHome: fresh('cargo') })) as { components: { name: string }[] };
+    expect(made.components.map((c) => c.name)).toEqual(expect.arrayContaining(['inner', 'lib', 'styler']));
   });
 });
 

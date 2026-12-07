@@ -49,7 +49,7 @@ export const SKIP = {
 };
 
 /** The licences a shipped component may carry: permissive, and compatible with Apache-2.0. */
-export const ALLOWED_LICENCES = ['Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'MIT', 'MIT OR Apache-2.0', 'Apache-2.0 OR MIT'];
+export const ALLOWED_LICENCES = ['0BSD', 'Apache-2.0', 'BSD-2-Clause', 'BSD-3-Clause', 'ISC', 'MIT', 'MIT OR Apache-2.0', 'Apache-2.0 OR MIT', 'OFL-1.1'];
 
 const mit = (holder) => [
   'MIT License', '', `Copyright (c) ${holder}`, '',
@@ -66,10 +66,12 @@ const mit = (holder) => [
 ].join('\n');
 
 /** The licence text of packages that publish none in the package itself: their upstream repository's. */
-export const LICENCE_TEXT = { 'onnxruntime-node': mit('Microsoft Corporation'), 'onnxruntime-common': mit('Microsoft Corporation') };
+export const LICENCE_TEXT = { 'onnxruntime-node': mit('Microsoft Corporation'), 'onnxruntime-common': mit('Microsoft Corporation'), 'react-remove-scroll-bar': mit('2025 Anton Korzunov <thekashey@gmail.com>') };
 
 /** What is said beside a component's licence: what it bundles, or where the rest of its notices are. */
 export const NOTES = {
+  '@fontsource-variable/geist': 'A font, shipped inside the machine console\u2019s page; the SIL Open Font License lets it be bundled with software, never sold by itself.',
+  '@fontsource-variable/geist-mono': 'A font, shipped inside the machine console\u2019s page; the SIL Open Font License lets it be bundled with software, never sold by itself.',
   'onnxruntime-node': 'Its native library bundles further third-party components. ONNX Runtime publishes their notices as ThirdPartyNotices.txt with each release; that file follows at the end of this document.',
 };
 
@@ -89,7 +91,15 @@ export const LAYA_NOTICE = [
 ].join('\n');
 
 const LICENCE_FILES = ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'LICENCE', 'LICENSE-MIT'];
-const licenceFile = (dir) => LICENCE_FILES.map((f) => path.join(dir, f)).find((f) => existsSync(f));
+// Matched whatever its case (clsx ships `license`): a macOS disk finds it either way, a Linux one only so.
+const licenceFile = (dir) => {
+  const here = existsSync(dir) ? readdirSync(dir) : [];
+  for (const f of LICENCE_FILES) {
+    const found = here.find((n) => n.toUpperCase() === f.toUpperCase());
+    if (found !== undefined) return path.join(dir, found);
+  }
+  return undefined;
+};
 
 /**
  * The third-party notices a release carries (Phase 10): every package it ships, every crate the sandbox helper is
@@ -117,7 +127,7 @@ function npmIntegrity(root) {
 
 export function notices({ root = ROOT, runtime = process.execPath, cargoHome = process.env.CARGO_HOME ?? path.join(homedir(), '.cargo') } = {}) {
   const parts = ['# Third-party notices', '', 'AAS ships these third-party components, each under its own licence.', ''];
-  const bundled = [];
+  const native = [];
   const add = (name, version, licence, text, where) => {
     if (!ALLOWED_LICENCES.includes(licence)) throw new Error(`${name} ${version} is licensed ${String(licence)}, which a release may not ship.`);
     if (text === undefined) throw new Error(`${name} ${version} has no licence text in ${where}.`);
@@ -131,8 +141,16 @@ export function notices({ root = ROOT, runtime = process.execPath, cargoHome = p
     if (Object.hasOwn(BUNDLED_NOTICES, name)) {
       const where = path.join(root, BUNDLED_NOTICES[name](pkg.version));
       if (!existsSync(where)) throw new Error(`${name} ${pkg.version} has no bundled notices at ${where}.`);
-      bundled.push(`## Components bundled in ${name} ${pkg.version}`, '', readFileSync(where, 'utf8').trimEnd(), '');
+      native.push(`## Components bundled in ${name} ${pkg.version}`, '', readFileSync(where, 'utf8').trimEnd(), '');
     }
+  }
+  // What the machine console's page was compiled from: its libraries are inside its bundle, not shipped as packages.
+  const ship = shipped(root);
+  for (const [name, dir] of [...bundled(root)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    if (ship.has(name)) continue;
+    const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const file = licenceFile(dir);
+    add(name, pkg.version, pkg.license, file === undefined ? LICENCE_TEXT[name] : readFileSync(file, 'utf8'), dir);
   }
   // The crates the helper is built from, as Cargo.lock pins them; the workspace's own have no source.
   const lock = readFileSync(path.join(root, 'Cargo.lock'), 'utf8');
@@ -147,7 +165,7 @@ export function notices({ root = ROOT, runtime = process.execPath, cargoHome = p
   // Node, as its official build carries its licence beside its bin folder.
   const nodeLicence = path.join(path.dirname(path.dirname(realpathSync(runtime))), 'LICENSE');
   add('Node.js', NODE_VERSION, 'MIT', existsSync(nodeLicence) ? readFileSync(nodeLicence, 'utf8') : undefined, nodeLicence);
-  return `${parts.join('\n')}\n${LAYA_NOTICE}${bundled.length === 0 ? '' : `\n${bundled.join('\n')}\n`}`;
+  return `${parts.join('\n')}\n${LAYA_NOTICE}${native.length === 0 ? '' : `\n${native.join('\n')}\n`}`;
 }
 
 /**
@@ -165,6 +183,14 @@ export function sbom({ version, root = ROOT, runtime, helper, cargoHome = proces
     const hash = integrity.get(`${name}@${pkg.version}`);
     if (hash === undefined) throw new Error(`${name} ${pkg.version} has no integrity hash in pnpm-lock.yaml.`);
     components.push({ type: 'library', name, version: pkg.version, purl: `pkg:npm/${name.replace('@', '%40')}@${pkg.version}`, licenses: [{ expression: pkg.license }], hashes: [{ alg: 'SHA-512', content: hash }] });
+  }
+  const ship = shipped(root);
+  for (const [name, dir] of [...bundled(root)].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    if (ship.has(name)) continue;
+    const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    const hash = integrity.get(`${name}@${pkg.version}`);
+    if (hash === undefined) throw new Error(`${name} ${pkg.version} has no integrity hash in pnpm-lock.yaml.`);
+    components.push({ type: 'library', name, version: pkg.version, purl: `pkg:npm/${name.replace('@', '%40')}@${pkg.version}`, licenses: [{ expression: pkg.license }], hashes: [{ alg: 'SHA-512', content: hash }], properties: [{ name: 'aas:bundled-in', value: '@aas/console' }] });
   }
   const lock = readFileSync(path.join(root, 'Cargo.lock'), 'utf8');
   for (const block of lock.split('[[package]]').slice(1)) {
@@ -277,9 +303,38 @@ export function shipped(root = ROOT) {
     if (!inWorkspace(root, dir) && !Object.hasOwn(SHIP, name)) throw new Error(`${name} is a production dependency in neither SHIP nor SKIP.`);
     found.set(name, dir);
     const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    // A bundle (the console's page) ships its built files alone: its libraries are compiled into them (bundled()).
+    if (isBundle(root, dir)) return;
     for (const dep of Object.keys(pkg.dependencies ?? {}).sort()) if (!Object.hasOwn(SKIP, dep)) visit(dep, findPackage(dir, dep));
   };
   for (const program of ['cli', 'service']) visit(`@aas/${program}`, realpathSync(path.join(root, 'packages', program)));
+  return found;
+}
+
+/** Whether a workspace package is a bundle: built into files that carry their libraries inside (`"aas": { "bundle": true }`). */
+function isBundle(root, dir) {
+  if (!inWorkspace(root, dir)) return false;
+  return JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')).aas?.bundle === true;
+}
+
+/**
+ * The packages compiled into the shipped bundles, by name, with their folders: each bundle's production dependencies
+ * and theirs, and the build tools whose CSS it says it carries (`"aas": { "css": [...] }`). They ship inside the
+ * bundle, so they are in the notices and the SBOM though no package of theirs is in the archive.
+ */
+export function bundled(root = ROOT) {
+  const found = new Map();
+  const visit = (name, dir) => {
+    if (found.has(name)) return;
+    found.set(name, dir);
+    const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    for (const dep of Object.keys(pkg.dependencies ?? {}).sort()) visit(dep, findPackage(dir, dep));
+  };
+  for (const [, dir] of shipped(root)) {
+    if (!isBundle(root, dir)) continue;
+    const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+    for (const dep of [...Object.keys(pkg.dependencies ?? {}), ...(pkg.aas.css ?? [])].sort()) visit(dep, findPackage(dir, dep));
+  }
   return found;
 }
 
@@ -299,8 +354,10 @@ export function stray(dist, src) {
 
 function packageEntries(name, dir, isWorkspace, platform, arch) {
   if (isWorkspace && !existsSync(path.join(dir, 'dist'))) throw new Error(`${name} has not been built; run pnpm build.`);
-  // A build left from a source file since moved or removed would ship code nobody reviews: refused.
-  if (isWorkspace && existsSync(path.join(dir, 'src'))) {
+  // A build left from a source file since moved or removed would ship code nobody reviews: refused. A bundle's build
+  // is one set of files made from all its sources at once, so it has no file-for-file match to check.
+  const bundle = isWorkspace && JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')).aas?.bundle === true;
+  if (isWorkspace && !bundle && existsSync(path.join(dir, 'src'))) {
     const stale = stray(path.join(dir, 'dist'), path.join(dir, 'src'));
     if (stale.length > 0) throw new Error(`${name} has built files with no source (${stale.join(', ')}): remove them, or clean and rebuild.`);
   }

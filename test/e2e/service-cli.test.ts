@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
 // The built aas-sentinel and aas programs, as separate processes, the way a person runs them.
-const sentinel = fileURLToPath(new URL('../../packages/service/dist/bin.js', import.meta.url));
+// The Sentinel, through the test launcher, which never reads this machine's Standard-mode record.
+const sentinel = fileURLToPath(new URL('../support/sentinel-bin.mjs', import.meta.url));
 const cli = fileURLToPath(new URL('../../packages/cli/dist/bin.js', import.meta.url));
 const helper = process.env.AAS_SANDBOX_HELPER ?? join(import.meta.dirname, '../../target/release/sandbox-helper');
 const dir = realpathSync(mkdtempSync('/tmp/aas-svc-cli-'));

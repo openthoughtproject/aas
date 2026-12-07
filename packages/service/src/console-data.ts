@@ -1,14 +1,16 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Json } from '@aas/core';
-import { pendingRequests, request } from '@aas/store';
+import { pendingRequests, request, withPasskey } from '@aas/store';
 
 /**
  * What the console shows for one project (aas docs/console-plan.md): read from its database, never changed here.
- * Everything is plain data; the page renders it as text. A request's `view` is exactly what a passkey signs.
+ * Everything is plain data; the page renders it as text. A request's `view` is exactly what a passkey signs, or what
+ * the person answers when it is routine.
  */
 export type ConsoleProject = {
   readonly project: { readonly id: string; readonly name: string; readonly autonomy: string; readonly written: readonly { readonly id: string; readonly purpose: string; readonly hours: number; readonly budget: string }[]; readonly agent: { readonly name: string; readonly model: string } | null; readonly grant: { readonly read: readonly string[]; readonly write: readonly string[]; readonly network: Json } | null };
-  readonly pending: readonly { readonly id: string; readonly ask: string; readonly group: string | null; readonly view: string; readonly requestedAt: string; readonly requestHash: string }[];
+  /** Each request waiting, and whether it is decided with the passkey (routine work is answered without one). */
+  readonly pending: readonly { readonly id: string; readonly ask: string; readonly group: string | null; readonly view: string; readonly requestedAt: string; readonly requestHash: string; readonly passkey: boolean }[];
   readonly groups: readonly ConsoleGroup[];
   readonly record: readonly { readonly seq: number; readonly at: string; readonly event: string; readonly body: Json }[];
   readonly prices: readonly { readonly model: string; readonly currency: string; readonly input: string; readonly output: string; readonly at: string }[];
@@ -21,7 +23,7 @@ export type ConsoleGroup = {
   readonly spent: string; readonly budget: string | null; readonly currency: string;
   readonly ended: { readonly how: string; readonly reason: string; readonly at: string } | null;
   readonly goals: readonly { readonly id: string; readonly statement: string; readonly check: string | null }[];
-  readonly tasks: readonly { readonly id: string; readonly purpose: string; readonly state: string; readonly attempts: readonly { readonly id: string; readonly number: number; readonly startedAt: string; readonly endedAt: string | null; readonly outcome: string | null; readonly spent: string; readonly changes: readonly { readonly path: string; readonly change: string; readonly text: boolean; readonly count?: number }[] }[] }[];
+  readonly tasks: readonly { readonly id: string; readonly purpose: string; readonly state: string; readonly attempts: readonly { readonly id: string; readonly number: number; readonly startedAt: string; readonly endedAt: string | null; readonly outcome: string | null; readonly why: string | null; readonly spent: string; readonly changes: readonly { readonly path: string; readonly change: string; readonly text: boolean; readonly count?: number }[] }[] }[];
 };
 
 const RECORD_LIMIT = 200;
@@ -45,7 +47,7 @@ export function consoleProject(db: DatabaseSync, p: { readonly id: string; reado
   const grant = authority === undefined ? null : { read: authority.files.read, write: authority.files.write, network: authority.network };
   const pending = pendingRequests(db).map((r) => {
     const s = r.subject as { ask?: unknown; group?: unknown };
-    return { id: r.id, ask: typeof s.ask === 'string' ? s.ask : 'call', group: typeof s.group === 'string' ? s.group : null, view: r.view, requestedAt: r.requestedAt, requestHash: (request(db, r.id) as { hash: string }).hash };
+    return { id: r.id, ask: typeof s.ask === 'string' ? s.ask : 'call', group: typeof s.group === 'string' ? s.group : null, view: r.view, requestedAt: r.requestedAt, requestHash: (request(db, r.id) as { hash: string }).hash, passkey: withPasskey(db, r) };
   });
   const groups = (db.prepare(`SELECT g.id, g.state, g.completion, g.deadline, g.supervision_contract AS c, p.plan, (SELECT json_extract(r.body, '$.subject.spec.goals') FROM approval_requests r WHERE r.id = p.request) AS goals, e.how, e.reason, e.at AS endedAt,
       (SELECT MIN(at) FROM audit_entries WHERE json_extract(body, '$.event') = 'group.created' AND json_extract(body, '$.group') = g.id) AS startedAt
@@ -91,7 +93,9 @@ function group(db: DatabaseSync, g: { id: string; state: string; completion: str
       .map((a) => {
         const left = (db.prepare("SELECT json_extract(body, '$.unexamined') AS n FROM audit_entries WHERE json_extract(body, '$.event') = 'attempt.changes' AND json_extract(body, '$.attempt') = ?").get(a.id) as { n: number | null } | undefined)?.n ?? null;
         const files = (db.prepare('SELECT path, change, before IS NOT NULL OR after IS NOT NULL AS text FROM attempt_changes WHERE attempt = ? ORDER BY path').all(a.id) as { path: string; change: string; text: number }[]).map((c) => ({ path: c.path, change: c.change, text: c.text === 1 }));
-        return { ...a, spent: spentByAttempt(a.id), changes: left === null ? files : [...files, { path: '', change: 'unexamined', text: false, count: left }] };
+        // Why it never started, when it did not (the agent not set up, its folder not made): the record says.
+        const why = (db.prepare("SELECT json_extract(body, '$.why') AS why FROM audit_entries WHERE json_extract(body, '$.event') = 'attempt.not_started' AND json_extract(body, '$.attempt') = ? ORDER BY seq DESC LIMIT 1").get(a.id) as { why: string | null } | undefined)?.why ?? null;
+        return { ...a, why, spent: spentByAttempt(a.id), changes: left === null ? files : [...files, { path: '', change: 'unexamined', text: false, count: left }] };
       }),
   }));
   return {

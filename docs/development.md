@@ -13,6 +13,13 @@ Node.js 22 (22.13 or later) or 24, pnpm 11.25, Rust 1.98.1 (pinned by `rust-tool
 | `pnpm rust:coverage` | The helper's tests with the 90% coverage floor |
 | `pnpm release <version> <folder>` | Builds a signed release for this machine (below) |
 
+## The console
+The machine console is the web app in `packages/console` (React, Tailwind CSS and shadcn/ui, built by Vite); its
+design system is in [console-design.md](console-design.md). `pnpm --filter @aas/console dev` serves it with fixture
+data and no Sentinel; `http://127.0.0.1:5173/__mock?mode=fresh` walks through setup on a machine not yet set up.
+`pnpm build` builds it with everything else, and the Sentinel serves what it built. Its pure logic is tested in
+`packages/console/test`; the rest in Chrome by `test/e2e/machine-console-browser.test.ts`.
+
 ## Releases
 `pnpm release 0.1.0 release/` builds the helper and the packages, then writes four files into `release/`:
 - `aas-0.1.0-<os>-<arch>.tar.gz`, which holds:

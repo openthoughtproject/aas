@@ -6,6 +6,7 @@ import { initProject } from '@aas/library';
 import { MACHINE_MIGRATIONS, PROJECT_MIGRATIONS, ensureKeyDirectory, migrate, open, projectAnchor, projectRevocations, recordRevocation, writeKey } from '@aas/store';
 import { startHost } from '../src/index.js';
 import { ask } from '../../../test/support/e2e.js';
+import { NO_MODE_FILE } from '../../../test/support/mode.js';
 import { seedSigned } from '../../../test/support/contracts.js';
 
 // /tmp, not the platform's deep temporary folder: socket paths have a small limit.
@@ -15,7 +16,7 @@ afterAll(() => {
 });
 const helper = process.env.AAS_SANDBOX_HELPER ?? join(import.meta.dirname, '../../../target/release/sandbox-helper');
 const T = timestamp('2026-11-18T09:00:00.000Z');
-const opts = { stateDir: join(dir, 's'), keyDir: join(dir, 'k'), helper, requiresAas: '0.1.0', tickMs: 50 };
+const opts = { stateDir: join(dir, 's'), keyDir: join(dir, 'k'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50 };
 const machine = <R>(f: (db: ReturnType<typeof open>) => R): R => {
   const db = open(join(dir, 's', 'machine.db'));
   try {

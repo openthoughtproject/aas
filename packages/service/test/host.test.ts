@@ -1,4 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +11,9 @@ import { initProject } from '@aas/library';
 import { serveEngine } from '@aas/decisions';
 import { heartbeat, moveProject, open, recordProcess, registerProject, removeProject } from '@aas/store';
 import { startAgentHost, startHost } from '../src/index.js';
+import { setupSteps } from '../src/setup.js';
 import { ask } from '../../../test/support/e2e.js';
+import { NO_MODE_FILE } from '../../../test/support/mode.js';
 
 // /tmp, not the platform's deep temporary folder: socket paths have a small limit.
 const dir = realpathSync(mkdtempSync('/tmp/aas-host-'));
@@ -23,10 +26,39 @@ const project = (path: string, name: string) => {
   return initProject(path, { name, commitLibrary: true }).id;
 };
 
+/** A made-up home with an agent installed where its installer puts it, so setup never looks at the real one. */
+const fakeHome = (name: string): string => {
+  const home = join(dir, name);
+  mkdirSync(join(home, '.local', 'share', 'claude', 'v1'), { recursive: true });
+  mkdirSync(join(home, '.local', 'bin'), { recursive: true });
+  writeFileSync(join(home, '.local', 'share', 'claude', 'v1', 'claude'), '#!/bin/sh\n');
+  chmodSync(join(home, '.local', 'share', 'claude', 'v1', 'claude'), 0o755);
+  if (!existsSync(join(home, '.local', 'bin', 'claude'))) copyFileSync(join(home, '.local', 'share', 'claude', 'v1', 'claude'), join(home, '.local', 'bin', 'claude'));
+  chmodSync(join(home, '.local', 'bin', 'claude'), 0o755);
+  mkdirSync(join(home, 'code', 'novel', '.git'), { recursive: true });
+  return realpathSync(home);
+};
+
+/** The console of a host, signed in: its setup route, posted to as the page does. */
+async function consoleOf(control: string): Promise<(body: Record<string, unknown>) => Promise<{ ok: boolean; data?: unknown; error?: { message: string } }>> {
+  const link = new URL(((await ask(control, { id: 'c', op: 'console-link' })).data as { url: string }).url);
+  const call = (path: string, method: string, headers: Record<string, string>, body?: string) => new Promise<{ headers: Record<string, unknown>; body: string }>((resolve, reject) => {
+    const r = request({ host: '127.0.0.1', port: link.port, path, method, headers: { host: link.host, ...headers } }, (res) => {
+      let text = '';
+      res.on('data', (c: Buffer) => { text += c.toString(); });
+      res.on('end', () => resolve({ headers: res.headers, body: text }));
+    });
+    r.on('error', reject);
+    r.end(body);
+  });
+  const session = String((await call(`${link.pathname}${link.search}`, 'GET', {})).headers.location).split('#s=')[1] ?? '';
+  return async (body) => JSON.parse((await call('/setup', 'POST', { 'content-type': 'application/json', origin: link.origin, 'x-aas-session': session }, JSON.stringify(body))).body) as { ok: boolean; data?: unknown; error?: { message: string } };
+}
+
 describe('one Sentinel for the machine', () => {
   it('serves each project it is given, each on its own socket, and finds the project a folder is in', { timeout: 30_000 }, async () => {
     const state = join(dir, 'state');
-    const opts = { stateDir: state, keyDir: join(dir, 'keys'), helper, requiresAas: '0.1.0', tickMs: 50, layaDir: join(import.meta.dirname, '../../decisions/test/fixtures/tiny') };
+    const opts = { stateDir: state, keyDir: join(dir, 'keys'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50, layaDir: join(import.meta.dirname, '../../decisions/test/fixtures/tiny') };
     const host = await startHost(opts);
     // A bundle that is not round 1 fails its pinned hashes: no engine, and the reason is kept.
     expect(host.engine).toBeUndefined();
@@ -93,7 +125,7 @@ describe('one Sentinel for the machine', () => {
     const machine = open(join(state, 'machine.db'));
     registerProject(machine, { id: randomUUID(), root: realpathSync(homedir()), addedAt: '2026-11-18T09:00:00.000Z' });
     machine.close();
-    const again = await startHost({ stateDir: opts.stateDir, keyDir: opts.keyDir, helper, requiresAas: opts.requiresAas, tickMs: opts.tickMs });
+    const again = await startHost({ stateDir: opts.stateDir, keyDir: opts.keyDir, helper, requiresAas: opts.requiresAas, modeFile: NO_MODE_FILE, tickMs: opts.tickMs });
     expect(again.engineProblem).toBeUndefined();
     const listed = await ask(again.control, { id: '1', op: 'projects' });
     expect(listed).toMatchObject({ ok: true, data: { engineProblem: null, projects: [
@@ -108,7 +140,7 @@ describe('one Sentinel for the machine', () => {
 
   it('refuses what would mix projects up when one moves, starts afresh or is removed, and follows changes another node made', { timeout: 60_000 }, async () => {
     const state = join(dir, 'life-state');
-    const host = await startHost({ stateDir: state, keyDir: join(dir, 'life-keys'), helper, requiresAas: '0.1.0', tickMs: 30 });
+    const host = await startHost({ stateDir: state, keyDir: join(dir, 'life-keys'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 30 });
     const call = (op: string, args: object = {}) => ask(host.control, { id: '1', op, ...args });
     try {
       const one = project(join(dir, 'life-one'), 'one');
@@ -165,7 +197,7 @@ describe('one Sentinel for the machine', () => {
     let closed = 0;
     const engine = { build: 'shared', calibration: 'c', noul: () => Promise.resolve({ kind: 'none' as const }), close: () => { closed += 1; return Promise.resolve(); } };
     const state = join(dir, 'shared');
-    const host = await startHost({ stateDir: state, keyDir: join(dir, 'keys'), helper, requiresAas: '0.1.0', tickMs: 50, engine: engine as never, now: () => '2026-11-18T09:00:00.000Z' as never });
+    const host = await startHost({ stateDir: state, keyDir: join(dir, 'keys'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50, engine: engine as never, now: () => '2026-11-18T09:00:00.000Z' as never });
     const p = project(join(dir, 'with-engine'), 'with-engine');
     expect(await ask(host.control, { id: '1', op: 'add', root: join(dir, 'with-engine') })).toMatchObject({ ok: true, data: { id: p, running: true } });
     expect(host.services.get(p)?.sentinel.engine).toBe(engine);
@@ -176,7 +208,7 @@ describe('one Sentinel for the machine', () => {
 
   it('in Standard mode, keeps project state in its own folder, puts sockets where the human\'s group can reach them, and takes the agent host', { timeout: 30_000 }, async () => {
     const gid = process.getgid?.() ?? 0;
-    const base = { stateDir: join(dir, 'std-state'), keyDir: join(dir, 'std-keys'), helper, requiresAas: '0.1.0', tickMs: 50, assumeIsolation: 'standard' as const };
+    const base = { stateDir: join(dir, 'std-state'), keyDir: join(dir, 'std-keys'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50, assumeIsolation: 'standard' as const };
     await expect(startHost(base)).rejects.toThrow('needs the group');
     const runDir = join(dir, 'std-run');
     const host = await startHost({ ...base, runDir, socketGroup: gid });
@@ -186,9 +218,19 @@ describe('one Sentinel for the machine', () => {
     expect(statSync(join(runDir, 'agents')).mode & 0o777).toBe(0o750);
     const [agentsSocket] = readdirSync(join(runDir, 'agents'));
     expect(statSync(join(runDir, 'agents', agentsSocket ?? '')).mode & 0o777).toBe(0o660);
-    const agentHost = startAgentHost({ sockets: join(runDir, 'agents'), helper, dir: join(dir, 'std-agent'), retryMs: 20 });
+    // Before an agent host connects (it starts at the person's next sign-in), setup says so and finds nothing.
+    const setup = await consoleOf(host.control);
+    expect(await setup({ op: 'detect' })).toMatchObject({ ok: true, data: { isolation: 'standard', agentHost: false, agents: [{ name: 'claude-code', found: null }, { name: 'codex', found: null }] } });
+    const stdHome = fakeHome('std-home');
+    const agentHost = startAgentHost({ sockets: join(runDir, 'agents'), helper, dir: join(dir, 'std-agent'), retryMs: 20, setup: setupSteps(stdHome, { PATH: join(stdHome, '.local', 'bin') }, () => '') });
     for (let i = 0; i < 200 && agentHost.connected() === 0; i += 1) await new Promise((r) => setTimeout(r, 10));
     expect(agentHost.connected()).toBe(1);
+    // Setup through the agent host, in the person's account: it finds the agent and checks its executable there.
+    // (Codex may really be installed on this machine, where Homebrew puts it; only the made-up Claude Code is checked.)
+    expect(await setup({ op: 'detect' })).toMatchObject({ ok: true, data: { agentHost: true, agents: [{ name: 'claude-code', found: join(stdHome, '.local', 'bin', 'claude') }, { name: 'codex' }] } });
+    expect(await setup({ op: 'connect', name: 'claude-code', binary: join(stdHome, '.local', 'share', 'claude', 'v1', 'claude'), key: 'sk-ant-test-key-1234', model: 'claude-opus-5-5' })).toEqual({ ok: true, data: { agent: 'claude-code' } });
+    expect(readFileSync(join(dir, 'std-keys', 'agents', 'claude-code.json'), 'utf8')).toContain('"model":"claude-opus-5-5"');
+    expect(await setup({ op: 'folders', path: join(stdHome, 'code') })).toMatchObject({ ok: true, data: { folders: [{ name: 'novel' }] } });
     const id = project(join(dir, 'std-project'), 'std');
     expect(await ask(host.control, { id: '1', op: 'add', root: join(dir, 'std-project') })).toMatchObject({ ok: true, data: { id, running: true, state: join(runDir, 'p', '1') } });
     // The project's state is the Sentinel's, out of the human's folder; its socket is in the run folder.
@@ -197,8 +239,9 @@ describe('one Sentinel for the machine', () => {
     expect(statSync(join(runDir, 'p', '1', 'control.sock')).mode & 0o777).toBe(0o660);
     expect(statSync(join(runDir, 'p')).mode & 0o777).toBe(0o750);
     expect(await ask(join(runDir, 'p', '1', 'control.sock'), { id: '1', op: 'status' })).toMatchObject({ ok: true });
-    agentHost.close();
+    // Closed while the agent host is still connected: its connection is ended, not waited on, so the node stops.
     await host.close();
+    agentHost.close();
     // Restarted, the project waits for the agent host (only it can read aas.yaml), then starts.
     const again = await startHost({ ...base, runDir, socketGroup: gid });
     expect(await ask(again.control, { id: '1', op: 'projects' })).toMatchObject({ ok: true, data: { projects: [{ id, running: false, problem: expect.stringContaining('No agent host') as unknown }] } });
@@ -218,7 +261,7 @@ describe('one Sentinel for the machine', () => {
   it('runs as one of several nodes: the leader serves the host socket, every node serves every project, and another takes over', { timeout: 90_000 }, async () => {
     const engineSocket = join(dir, 'laya.sock');
     const laya = await serveEngine({ build: 'laya-x', calibration: 'c', noul: () => Promise.resolve({ ok: false, why: 'unavailable' }), close: () => Promise.resolve() }, engineSocket);
-    const base = { stateDir: join(dir, 'multi'), keyDir: join(dir, 'multi-keys'), helper, requiresAas: '0.1.0', tickMs: 30, leaseTtlMs: 300, supervised: true, engineSocket };
+    const base = { stateDir: join(dir, 'multi'), keyDir: join(dir, 'multi-keys'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 30, leaseTtlMs: 300, supervised: true, engineSocket };
     const a = await startHost({ ...base, node: 'na' });
     expect(a.engine?.build).toBe('laya-x');
     const b = await startHost({ ...base, node: 'nb' });
@@ -281,7 +324,7 @@ describe('one Sentinel for the machine', () => {
   });
 
   it('starts three nodes at once on a machine with a project, each serving it, with one leading', { timeout: 60_000 }, async () => {
-    const base = { stateDir: join(dir, 'three'), keyDir: join(dir, 'three-keys'), helper, requiresAas: '0.1.0', tickMs: 30, leaseTtlMs: 600, supervised: true };
+    const base = { stateDir: join(dir, 'three'), keyDir: join(dir, 'three-keys'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 30, leaseTtlMs: 600, supervised: true };
     // The project is registered and its databases made by one node, then all three start together.
     const first = await startHost({ ...base, node: 'n0' });
     const id = project(join(dir, 'three-project'), 'three');
@@ -311,8 +354,37 @@ describe('one Sentinel for the machine', () => {
     service.close();
   });
 
+  it('sets the machine up from its console: finds the agents, connects one, lists folders, makes and serves a project, links a passkey', { timeout: 60_000 }, async () => {
+    const home = fakeHome('basic-home');
+    const host = await startHost({ stateDir: join(dir, 'setup-state'), keyDir: join(dir, 'setup-keys'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50, setupFor: { home, env: { PATH: join(home, '.local', 'bin') } } });
+    try {
+      const setup = await consoleOf(host.control);
+      const found = await setup({ op: 'detect' }) as { data: { isolation: string; agentHost: boolean; agents: { name: string; found: string | null; setUp: boolean }[] } };
+      expect(found.data).toMatchObject({ isolation: 'basic', agentHost: true });
+      expect(found.data.agents.find((a) => a.name === 'claude-code')).toMatchObject({ found: join(home, '.local', 'bin', 'claude'), setUp: false });
+      // Connected with its key: kept owner-only by the Sentinel, never given back.
+      expect(await setup({ op: 'connect', name: 'claude-code', binary: join(home, '.local', 'share', 'claude', 'v1', 'claude'), key: 'sk-ant-test-key-1234' })).toEqual({ ok: true, data: { agent: 'claude-code' } });
+      expect(readFileSync(join(dir, 'setup-keys', 'agents', 'claude-code.json'), 'utf8')).toContain('"model":"claude-sonnet-5-5"');
+      expect(((await setup({ op: 'detect' })) as typeof found).data.agents.find((a) => a.name === 'claude-code')?.setUp).toBe(true);
+      expect(await setup({ op: 'connect', name: 'vim', key: 'sk-x' })).toMatchObject({ ok: false, error: { message: 'Connect Claude Code or Codex.' } });
+      // Folders inside the home, a project made in one and served at once.
+      expect(await setup({ op: 'folders' })).toMatchObject({ ok: true, data: { path: home, folders: [{ name: 'code' }] } });
+      expect(await setup({ op: 'folders', path: join(home, 'code') })).toMatchObject({ ok: true, data: { folders: [{ name: 'novel', git: true, project: false }] } });
+      const made = await setup({ op: 'project', path: join(home, 'code', 'novel'), name: 'novel', commitLibrary: false }) as { data: { project: string; id: string; root: string } };
+      expect(made.data).toMatchObject({ project: 'novel', root: join(home, 'code', 'novel') });
+      expect(readFileSync(join(home, 'code', 'novel', 'aas.yaml'), 'utf8')).toContain('claude-code');
+      for (let i = 0; i < 300 && !host.services.has(made.data.id); i += 1) await new Promise((r) => setTimeout(r, 10));
+      // The passkey's registration link, for the first passkey on this machine.
+      const linked = await setup({ op: 'register', project: made.data.id }) as { data: { url: string } };
+      expect(linked.data.url).toMatch(/^http:\/\/localhost:\d+\//);
+      expect(await setup({ op: 'nothing' })).toMatchObject({ ok: false, error: { message: 'Setup does detect, connect, folders, project and register.' } });
+    } finally {
+      await host.close();
+    }
+  });
+
   it('refuses a state folder too deep for its sockets', async () => {
     const deep = join(tmpdir(), 'x'.repeat(80));
-    await expect(startHost({ stateDir: deep, keyDir: join(dir, 'keys'), helper, requiresAas: '0.1.0' })).rejects.toThrow('too deep for the Sentinel\'s sockets');
+    await expect(startHost({ stateDir: deep, keyDir: join(dir, 'keys'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE })).rejects.toThrow('too deep for the Sentinel\'s sockets');
   });
 });

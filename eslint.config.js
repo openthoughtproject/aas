@@ -2,7 +2,7 @@ import js from '@eslint/js';
 import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
-  { ignores: ['**/dist/**', 'coverage/**', 'target/**', 'node_modules/**', '.stryker-tmp/**', 'reports/**'] },
+  { ignores: ['**/dist/**', 'coverage/**', 'target/**', 'node_modules/**', '.stryker-tmp/**', 'reports/**', 'packages/console/src/components/ui/**'] },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   {
@@ -32,6 +32,11 @@ export default tseslint.config(
     // Tests wrap calls in thunks (`() => checkAward(...)`) to assert refusals; that is not a confusing void.
     files: ['**/test/**/*.ts'],
     rules: { '@typescript-eslint/no-confusing-void-expression': 'off' },
+  },
+  {
+    // React event handlers are arrow shorthands that return a setter's void (`onClick={() => setOpen(true)}`).
+    files: ['packages/console/**/*.ts', 'packages/console/**/*.tsx'],
+    rules: { '@typescript-eslint/no-confusing-void-expression': ['error', { ignoreArrowShorthand: true }] },
   },
   { files: ['**/*.js', '**/*.mjs'], ...tseslint.configs.disableTypeChecked },
   { files: ['scripts/**/*.mjs'], languageOptions: { globals: { process: 'readonly' } } },

@@ -8,9 +8,10 @@ import { nextRun, parseBudget } from '@aas/sentinel';
 import { MAX_VIEW_LINES, addRequest } from '@aas/store';
 
 /**
- * `aas start <group>` (decision log §73): the group as aas.yaml writes it now, with the project's agent, put to the
- * human as a request; or a goal, as a sentence, for the agent to plan the work for. Nothing runs until they approve
- * exactly this with a passkey; the group runtime then awards it (`startGroup`).
+ * `aas start <group>` (decision log §73): the group as aas.yaml writes it now, with the project's agent, made a request
+ * the person asked for; or a goal, as a sentence, for the agent to plan the work for. The service decides it at once as
+ * theirs, or, on a first start, with the grant and the price it needs (founder ruling, 2026-12-04); the group runtime
+ * then awards exactly this (`startGroup`).
  */
 export function requestStart(db: DatabaseSync, p: ProjectFile, name: Json | undefined, now: () => Timestamp, planned: { readonly hours?: Json; readonly budget?: Json } = {}): { request: string; group: string } {
   if (typeof name !== 'string') throw new AasFailure('usage.invalid_argument', 'Name a group from aas.yaml, or give a goal in quotes.', {});
@@ -33,7 +34,7 @@ export function requestStart(db: DatabaseSync, p: ProjectFile, name: Json | unde
   const view = (goal !== undefined ? [
     `Have ${p.agent.name} plan and do the work for this goal, as ${run}: ${goal}`,
     `Deadline: ${String(g.hours)} ${g.hours === 1 ? 'hour' : 'hours'}. Budget: ${g.budget}. Agent: ${p.agent.name}, model ${p.agent.model}.`,
-    'It first reads the project, changing nothing, and proposes the tasks; you see them before any runs, unless the project is autonomous.',
+    `It first reads the project, changing nothing, and proposes the tasks; ${p.autonomy === 'observe' ? 'you see them before any runs.' : 'they then run as proposed.'}`,
     'It works within the project\'s grant.',
   ] : [
     `Start ${g.completion === 'terminal' ? 'the group' : 'the standing group'} ${g.id} as ${run}: ${g.purpose}`,

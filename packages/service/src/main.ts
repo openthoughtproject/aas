@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { AAS_VERSION, describeError, diagnosticLine, standardPaths } from '@aas/core';
-import { modeGroup } from './mode.js';
+import { detectIsolation, modeFileFor, modeGroup } from './mode.js';
 import type { Host } from './host.js';
 import { startHost } from './host.js';
 import type { Machine } from './nodes.js';
@@ -87,6 +87,9 @@ export async function runService(args: readonly string[], env: NodeJS.ProcessEnv
   if (o.program === undefined || args.includes('--node')) return runSentinel(args, env, o);
   const count = nodeCount(o.cores ?? cores(), option('nodes') ?? env.AAS_NODES);
   if (count === 1) return runSentinel(args, env, o);
+  // The record is checked before the service takes the run folder, so a Sentinel started in the wrong account is told
+  // why (this machine runs Standard mode in another account), not refused by the folder's owner.
+  detectIsolation({ path: o.modeFile ?? modeFileFor(o.platform), uid: process.getuid?.() ?? -1 });
   // Each node is given the same places, and none starts a Laya of its own.
   const passed = ['state-dir', 'key-dir', 'helper'].flatMap((name) => {
     const value = option(name);
@@ -126,11 +129,16 @@ export type Proc = {
   exitCode?: number | string | null | undefined;
 };
 
+/** How long a node's closing may take before the node ends anyway. */
+export const NODE_STOP_MS = 10_000;
+
 /**
  * aas-sentinel itself (bin.ts): it serves until SIGTERM or SIGINT. A node tells the service it is up instead of
  * announcing itself, and ends when the service is gone; anything that stops it starting is said, with status 1.
+ * `modeFile` is for tests alone, which must not read this machine's Standard-mode record; the installed program never
+ * passes it, and it never comes from the environment (core/standard.ts).
  */
-export async function runProgram(args: readonly string[], proc: Proc, program: string): Promise<void> {
+export async function runProgram(args: readonly string[], proc: Proc, program: string, o: { readonly modeFile?: string } = {}): Promise<void> {
   // An error nothing caught is written as one redacted line, never Node's stack, and the process ends: its state can
   // no longer be trusted, and the service starts a node again (ASVS V16.3.4, V16.5.4).
   proc.on('uncaughtException', (e) => {
@@ -138,7 +146,7 @@ export async function runProgram(args: readonly string[], proc: Proc, program: s
     proc.exit?.(70);
   });
   try {
-    const service = await runService(args, proc.env, { execPath: proc.execPath, platform: proc.platform, program });
+    const service = await runService(args, proc.env, { execPath: proc.execPath, platform: proc.platform, program, ...given({ modeFile: o.modeFile }) });
     const send = proc.send;
     const report = 'node' in service && args.includes('--node') && send !== undefined ? reportToService(service.node, (m) => send.call(proc, m)) : undefined;
     if (report === undefined) proc.stderr.write(announce(service));
@@ -150,6 +158,9 @@ export async function runProgram(args: readonly string[], proc: Proc, program: s
         proc.exitCode = 0;
         if (report !== undefined && proc.connected === true) proc.disconnect?.();
       });
+      // A node whose service is gone must not outlive it, holding the cluster's lead from the one that replaces it,
+      // even if something keeps its closing from finishing: it ends after ten seconds regardless.
+      if (report !== undefined) setTimeout(() => proc.exit?.(0), NODE_STOP_MS).unref();
     };
     proc.on('SIGTERM', stop);
     proc.on('SIGINT', stop);

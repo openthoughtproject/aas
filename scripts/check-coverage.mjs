@@ -24,8 +24,14 @@ export function sourceInventory(root) {
   for (const entry of readdirSync(path.join(root, 'scripts'), { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith('.mjs')) files.push(path.join(root, 'scripts', entry.name));
   }
-  return files;
+  return files.filter((f) => !BROWSER_BOUND.includes(path.relative(root, f).split(path.sep).join('/')));
 }
+
+/**
+ * The console's modules that need a browser (its API client, data hooks and clock): proven by the browser test
+ * (test/e2e/machine-console-browser.test.ts), not here. Its pure logic is counted like every other source file.
+ */
+export const BROWSER_BOUND = ['packages/console/src/lib/api.ts', 'packages/console/src/lib/data.ts', 'packages/console/src/lib/actions.ts', 'packages/console/src/lib/decide.ts', 'packages/console/src/lib/setup.ts', 'packages/console/src/hooks/use-mobile.ts', 'packages/console/src/hooks/use-now.ts'];
 
 export function verifyCoverage(report, files) {
   if (files.length === 0) throw new Error('The owned source inventory is empty.');

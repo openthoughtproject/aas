@@ -126,15 +126,29 @@ describe('the command line with a running service', () => {
       return { code, out: x.out.join(''), err: x.err.join('') };
     };
     expect((await cmd('groups')).out).toBe('g  terminal  active\n');
-    expect((await cmd('renew', 'g')).out).toMatch(/^Asked\. Decide it with: aas approve renew-g-/);
-    expect((await cmd('end', 'g')).out).toMatch(/^Asked\. Decide it with: aas approve end-g-/);
+    // Renewing with no new tools is routine work, decided at once with no passkey (the runtime finds g is not standing,
+    // and says so in the record).
+    expect((await cmd('renew', 'g')).out).toBe('Renewing g now.\n');
     expect((await cmd('renew', 'nope')).err).toContain('no such group');
-    // A renewal may add tools, each named as lineage@version and pinned by its code when you are asked.
-    expect((await cmd('renew', 'g', '--tools', 'wordcount@1')).out).toMatch(/^Asked\. Decide it with: aas approve renew-g-/);
-    expect((await cmd('feed')).out).toMatch(/Renew the group g, and let it use wordcount@1 \(code [0-9a-f]{12}\)\?/);
+    // A renewal may add tools, each named as lineage@version and pinned by its code when you are asked: that needs
+    // your passkey.
+    const tools = await cmd('renew', 'g', '--tools', 'wordcount@1');
+    expect(tools.out).toMatch(/^Asked, since it adds tools\. Approve it with your passkey: aas approve renew-g-[0-9a-f]{12}\n$/);
+    expect((await cmd('feed')).out).toMatch(/Renew the group g, and let it use wordcount@1 \(code [0-9a-f]{12}\)\?\n$/);
+    const asked = /renew-g-[0-9a-f]{12}/.exec(tools.out)?.[0] ?? '';
+    expect((await cmd('answer', asked, 'yes')).err).toContain(`This needs your passkey: aas approve ${asked}`);
     expect((await cmd('renew', 'g', '--tools', 'lib:one:fmt@1')).err).toContain('There is no tool lib:one:fmt@1 in this project');
     expect((await cmd('renew', 'g', '--tools', 'Bad Name')).err).toContain('name it as lineage@version');
     expect((await cmd('end', 'g', '--tools', 'wordcount@1')).err).toContain('Tools are added to a group when it renews.');
+    expect((await cmd('judge')).out).toBe('No goals are waiting for your judgement.\n');
+    // A request is named by its id, or enough of it to mean one the person has seen; never by a word like its kind.
+    expect((await cmd('judge', 'nothing', 'met')).err).toContain('at least its first 12 characters');
+    expect((await cmd('judge', 'nothing-like-this', 'met')).err).toContain('Nothing waiting starts with nothing-like-this.');
+    // Ending is routine too: decided at once, through the command line, and the group ends.
+    expect((await cmd('end', 'g')).out).toBe('Ending g: its running work winds down.\n');
+    for (let i = 0; i < 60 && (await cmd('groups')).out !== 'g  terminal  ended\n'; i += 1) await new Promise((r) => setTimeout(r, 50));
+    expect((await cmd('groups')).out).toBe('g  terminal  ended\n');
+    expect(granted.db.prepare("SELECT decision, channel FROM person_decisions WHERE request LIKE 'end-g-%'").all()).toEqual([{ decision: 'approve', channel: 'cli' }]);
     // Replies come back in canonical (sorted) order.
     expect((await cmd('doctor')).out).toMatch(/^autonomy: supervised\nengine: none\nhelper: (true|false)\nisolation: basic\nlibraryFile: (true|false)\nproject: granted\nrootGrant: true\n$/);
     for (let i = 0; i < 60 && !(await cmd('library')).out.includes('revision'); i += 1) await new Promise((r) => setTimeout(r, 50));

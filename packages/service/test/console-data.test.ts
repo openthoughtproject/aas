@@ -42,4 +42,14 @@ describe('the console\'s view of a project', () => {
       expect(typeof g.purpose).toBe('string');
     }
   });
+
+  it('says why an attempt never started, and nothing for one that did', () => {
+    const db = open(':memory:');
+    migrate(db, PROJECT_MIGRATIONS, { now: T });
+    seedSigned(db, seedCustody(generateKeyPair().privateKey), { project: '/p', now: T, attempts: ['a1', 'a2'] });
+    audited(db, T, { event: 'attempt.not_started', attempt: 'a1', why: 'The agent claude-code is not set up on this machine.' }, () => undefined);
+    const attempts = consoleProject(db, { id: 'pr', name: 'p', autonomy: 'supervised' }).groups.flatMap((g) => g.tasks.flatMap((t) => t.attempts));
+    expect(attempts.find((a) => a.id === 'a1')?.why).toBe('The agent claude-code is not set up on this machine.');
+    expect(attempts.find((a) => a.id === 'a2')?.why).toBeNull();
+  });
 });

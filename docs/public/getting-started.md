@@ -12,45 +12,52 @@ says if that folder is not on your PATH. On macOS, a notice says `aas-sentinel` 
 Sentinel. Pass options after `sh -s --` (`--no-laya`, `--no-service`, or `--standard` with `sudo sh`).
 
 ## Set the machine up
-```bash
-aas setup
-```
+When the installer finishes, AAS opens in your browser on its setup, in three steps:
 
-It finds Claude Code and Codex and asks for each one's API key, with nothing shown as you type. Keys are kept with the
-Sentinel's keys, out of every sandbox's reach. An agent installed somewhere else is set up with
-`aas agent <name> --binary <path> --url <provider>`, its key on standard input.
+1. **Connect an agent.** Setup finds Claude Code and Codex where they are installed; paste each one's API key. Keys
+   are kept with the Sentinel's keys, out of every sandbox's reach, and never shown again.
+2. **Add a project.** Choose the folder in the folder browser. AAS writes `aas.yaml` there with starter permissions:
+   read the project, write `src`, no network.
+3. **Register your passkey.** Once for the machine. It is asked for only for authority: a project's permissions, a
+   model's price, installing a library, going over a budget, adding or removing a passkey.
 
-## Start a project
-```bash
-cd ~/work/novel
-aas init
-```
-
-`aas init` writes `aas.yaml`, named after the folder, with the agent `aas setup` set up and the model it uses. On a
-machine with no passkey yet it prints a link to register one, once for every project. Edit `aas.yaml` first if the
-starter permissions (read the project, write `src`, no network) are not what you want.
+If the page does not open, run `aas open`. In Standard mode, sign out and back in once so AAS can run agents as you.
+From the terminal, `aas setup` connects agents and `aas init`, in a project's folder, makes a project; an agent
+installed somewhere unusual is set up with `aas agent <name> --binary <path> --url <provider>`, its key on standard
+input.
 
 ## Start work
 Write a group of work in `aas.yaml` (its purpose, hours, budget, goals and tasks) and run `aas start <group>`, or give
 a goal as a sentence:
 
 ```bash
-aas start "Add tests for the parser"   # the agent plans, reading only; you approve its plan before it runs
+aas start "Add tests for the parser"   # the agent plans, reading only, then works through its plan
 ```
 
-`aas start` prints one link. The first start in a project also asks for the project's grant and the model's price,
-from the dated list each release carries: all on one page, approved with one Touch ID. Later starts need only their
-own approval. A model the list does not have needs `aas price <model> --input "…" --output "…"` first.
+Routine work needs no passkey. A start runs at once, within the project's grant, and `aas stop` or the console stops
+it. The first start in a project waits for the project's grant and the model's price, from the dated list each release
+carries: `aas start` prints one link for them, and you approve them together with one Touch ID. A model the list does
+not have needs `aas price <model> --input "…" --output "…"` first. In an observe project the agent's plan is put to
+you before it runs; answer it with `aas answer <request> yes` or `no`.
 
-`aas approve` with no request decides everything waiting in the project on one page. Goals with no check of their own
-are yours to judge (`aas judge` lists them, with Laya's second opinion).
+Goals with no check of their own are yours to judge: `aas judge` lists them, with Laya's second opinion, and
+`aas judge <request> met` or `unmet` judges one. Ending a group (`aas end <group>`) and renewing one (`aas renew
+<group>`) need no passkey either.
+
+What gives authority still needs your passkey: the grant, a price, a library, a passkey, a signing key, a looser
+guardrail, a tool call at observe, spending past a budget, and tools added to a group. `aas approve` with no request
+decides everything that waits for it on one page. The record notes every decision made without a passkey, and whether
+it came from the console or the command line. The command line cannot tell you from another program in your account:
+such a program could do routine work through it, within your grant, and nothing more.
 
 ## Day to day
 | To | Run |
 | --- | --- |
 | See what is waiting for you | `aas feed`, or `aas open` for the console |
-| Decide a request | `aas approve <request>` |
-| See the goals waiting for your judgement | `aas judge` |
+| Approve what needs your passkey | `aas approve <request>` |
+| Answer routine work, with no passkey | `aas answer <request> yes` or `no` |
+| See the goals waiting for your judgement, and judge one | `aas judge`, `aas judge <request> met` or `unmet` |
+| End or renew a group | `aas end <group>`, `aas renew <group>` |
 | See what is running | `aas status` |
 | Stop everything now | `aas stop` (then `aas resume`) |
 | Revoke a contract | `aas revoke <contract> --reason "…"` |

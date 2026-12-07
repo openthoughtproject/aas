@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import type { Server, Socket } from 'node:net';
 import { createServer } from 'node:net';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Json, Timestamp } from '@aas/core';
 import { AasFailure, describeError, diagnosticLine, canonicalPath, timestamp } from '@aas/core';
@@ -18,7 +19,7 @@ import type { Service, ServiceOptions } from './service.js';
 import { custodyFor, rotateKeys, startService } from './service.js';
 import { agentsSetUp, writeAgentSetup } from './work.js';
 import { MachineConsole } from './console.js';
-import { consolePage } from './console-page.js';
+import { AGENT_KINDS, setupSteps } from './setup.js';
 import { homeFolders } from '@aas/sandbox';
 
 /**
@@ -36,6 +37,8 @@ import { homeFolders } from '@aas/sandbox';
  */
 export type HostOptions = {
   readonly stateDir: string;
+  /** Whose home and environment setup looks in, in Basic mode: the person's own (tests give a made-up one). */
+  readonly setupFor?: { readonly home: string; readonly env: NodeJS.ProcessEnv };
   readonly keyDir: string;
   readonly helper: string;
   readonly layaDir?: string;
@@ -253,6 +256,53 @@ export async function startHost(o: HostOptions): Promise<Host> {
   let board: MachineConsole | undefined;
   let boardOrigin: string | undefined;
   const keys = custodyFor(o.keyDir);
+  // Setting up from the console (setup.ts): the steps that need the person's files run where those are, here in Basic
+  // mode, in the agent host in Standard mode, whose account this one is not.
+  const steps = remote === undefined ? setupSteps(o.setupFor?.home ?? homedir(), o.setupFor?.env ?? process.env) : undefined;
+  const step = async (name: 'detect' | 'binary' | 'folders' | 'project', args: Record<string, Json> = {}): Promise<Json> => {
+    if (remote !== undefined) return remote.setup(name, args);
+    return steps?.[`setup.${name}`]?.(args) as Json;
+  };
+  const connectAgent = async (name: string, binary: string, url: string, key: string, model: string | undefined): Promise<string> => {
+    const checked = remote === undefined || !binary.startsWith('/') ? undefined : await remote.setup('binary', { path: binary }) as { real: string; runnable: boolean };
+    return writeAgentSetup(o.keyDir, name, binary, url, key, [o.stateDir, ...guarded], model, checked).installRoot;
+  };
+  const text = (v: Json | undefined): string => (typeof v === 'string' ? v : '');
+  const setup = async (op: string, r: { readonly [k: string]: Json }): Promise<Json> => {
+    switch (op) {
+      case 'detect': {
+        const set = new Set(agentsSetUp(o.keyDir).map((a) => a.name));
+        // In Standard mode the agent host may not be running yet (it starts at the person's next sign-in).
+        const found = await step('detect').then((d) => (d as { agents: { name: string; found: string | null; model: string }[] }).agents, () => undefined);
+        return {
+          isolation, agentHost: found !== undefined,
+          agents: AGENT_KINDS.map((k) => {
+            const f = found?.find((x) => x.name === k.name);
+            return { name: k.name, label: k.label, provider: k.provider, keyHint: k.keyHint, install: k.install, found: f?.found ?? null, model: f?.model ?? k.model, setUp: set.has(k.name) };
+          }),
+        };
+      }
+      case 'connect': {
+        const kind = AGENT_KINDS.find((k) => k.name === r.name);
+        if (kind === undefined) throw new AasFailure('usage.invalid_argument', `Connect ${AGENT_KINDS.map((k) => k.label).join(' or ')}.`, {});
+        await connectAgent(kind.name, text(r.binary), kind.url, text(r.key), typeof r.model === 'string' && r.model !== '' ? r.model : kind.model);
+        return { agent: kind.name };
+      }
+      case 'folders':
+        return step('folders', typeof r.path === 'string' ? { path: r.path } : {});
+      case 'project': {
+        // The first agent set up becomes the project's, with its default model, as aas init names it.
+        const agent = agentsSetUp(o.keyDir).map((a) => ({ name: a.name, model: a.model ?? AGENT_KINDS.find((k) => k.name === a.name)?.model ?? null })).find((a) => a.model !== null);
+        const made = await step('project', { path: text(r.path), name: text(r.name), commitLibrary: r.commitLibrary === true, ...(agent === undefined ? {} : { agent: agent as Json }) }) as { root: string };
+        const served = await ops.add?.({ op: 'add', root: made.root } as unknown as Request) as { id?: string };
+        return { project: text(r.name), id: served.id ?? null, root: made.root };
+      }
+      case 'register':
+        return { url: serviceNamed(text(r.project)).sentinel.registerLink() };
+      default:
+        throw new AasFailure('usage.invalid_argument', 'Setup does detect, connect, folders, project and register.', { op });
+    }
+  };
   const ops: Readonly<Record<string, (r: Request) => Promise<Json> | Json>> = {
     add: async (r) => {
       const root = await folder(r.root);
@@ -341,11 +391,11 @@ export async function startHost(o: HostOptions): Promise<Host> {
       }
       return { rotated: rotated as unknown as Json };
     },
-    // An agent's setup on this machine (`aas agent`): where it is, and its provider and key, kept beside the keys.
-    agent: (r) => {
+    // An agent's setup on this machine (`aas agent`, `aas setup`): where it is, and its provider and key, kept beside
+    // the keys. Its executable is checked where agents run (the agent host, in Standard mode).
+    agent: async (r) => {
       const text = (v: Json | undefined): string => (typeof v === 'string' ? v : '');
-      const { installRoot } = writeAgentSetup(o.keyDir, text(r.name), text(r.binary), text(r.url), text(r.key), [o.stateDir, ...guarded], typeof r.model === 'string' ? r.model : undefined);
-      return { agent: text(r.name), installRoot };
+      return { agent: text(r.name), installRoot: await connectAgent(text(r.name), text(r.binary), text(r.url), text(r.key), typeof r.model === 'string' ? r.model : undefined) };
     },
     // What setting up has done on this machine (aas setup, aas init): the agents and their default models, never their
     // keys, and how many passkeys the machine has that can still decide.
@@ -357,7 +407,7 @@ export async function startHost(o: HostOptions): Promise<Host> {
     'console-link': async () => {
       board ??= new MachineConsole({
         custody: keys,
-        page: consolePage,
+        setup,
         challenge: (project, ids, decision, shown) => serviceNamed(project).sentinel.consoleChallenge(ids, decision, shown) as unknown as Json,
         decide: (project, ids, body, origin) => ({ decided: serviceNamed(project).sentinel.consoleDecide(ids, body, origin) }),
         act: (project, op, args) => serviceNamed(project).consoleAct(op, args),
@@ -394,10 +444,13 @@ export async function startHost(o: HostOptions): Promise<Host> {
     })();
   });
   const agentsSocket = join(runDir, 'agents', `${node}.sock`);
+  // The agent host keeps its connection to each node open for as long as it runs: closing ends it, rather than
+  // waiting on it (a node that waited never stopped, and outlived its service; AAS 0.1.2).
   const closeServer = (srv: Server): Promise<void> => new Promise<void>((resolve) => {
     srv.close(() => {
       resolve();
     });
+    remote?.socket?.destroy();
   });
   const closeShared = async (): Promise<void> => {
     await board?.close();

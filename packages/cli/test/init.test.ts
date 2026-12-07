@@ -8,6 +8,7 @@ import { libraryJson, readProject, signLibrary, writeProject, writeYaml } from '
 import { generateKeyPair, seedCustody } from '@aas/core';
 import { addPasskey } from '@aas/store';
 import { Readable } from 'node:stream';
+import { NO_MODE_FILE } from '../../../test/support/mode.js';
 
 const dir = realpathSync(mkdtempSync(join(tmpdir(), 'aas-cli-init-')));
 afterAll(() => {
@@ -33,10 +34,10 @@ describe('aas init', () => {
     const folder = join(dir, 'b');
     mkdirSync(folder);
     const ok = capture();
-    expect(await run(['init', '--name', 'b', '--commit-library', 'yes', '--autonomy', 'observe', '--licence', 'MIT', '--dir', folder, '--json'], ok.io)).toBe(0);
+    expect(await run(['init', '--name', 'b', '--commit-library', 'yes', '--autonomy', 'observe', '--licence', 'MIT', '--dir', folder, '--state-dir', join(dir, 'no-sentinel'), '--json'], ok.io)).toBe(0);
     expect(JSON.parse(ok.out.join(''))).toMatchObject({ ok: true, data: { name: 'b', autonomy: 'observe', library: { commitToGit: true, licence: 'MIT' } } });
     const again = capture();
-    expect(await run(['init', '--name', 'b', '--commit-library', 'yes', '--dir', folder, '--json'], again.io)).not.toBe(0);
+    expect(await run(['init', '--name', 'b', '--commit-library', 'yes', '--dir', folder, '--state-dir', join(dir, 'no-sentinel'), '--json'], again.io)).not.toBe(0);
     expect(JSON.parse(again.out.join(''))).toMatchObject({ ok: false, error: { code: 'conflict.version_mismatch' } });
     // Without --name or --commit-library: named after its folder, its living library kept out of git.
     const plain = join(dir, 'My Notes!');
@@ -61,7 +62,7 @@ describe('aas init with the machine\'s Sentinel running', () => {
     const short = realpathSync(mkdtempSync('/tmp/aas-cli-host-'));
     const state = join(short, 's');
     const helper = process.env.AAS_SANDBOX_HELPER ?? join(import.meta.dirname, '../../../target/release/sandbox-helper');
-    const host = await startHost({ stateDir: state, keyDir: join(short, 'k'), helper, requiresAas: '0.1.0', tickMs: 50 });
+    const host = await startHost({ stateDir: state, keyDir: join(short, 'k'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50 });
     try {
       const novel = join(short, 'novel');
       mkdirSync(novel);
@@ -112,7 +113,7 @@ describe('a project through its life', () => {
     const short = realpathSync(mkdtempSync('/tmp/aas-cli-life-'));
     const state = join(short, 's');
     const helper = process.env.AAS_SANDBOX_HELPER ?? join(import.meta.dirname, '../../../target/release/sandbox-helper');
-    const host = await startHost({ stateDir: state, keyDir: join(short, 'k'), helper, requiresAas: '0.1.0', tickMs: 50 });
+    const host = await startHost({ stateDir: state, keyDir: join(short, 'k'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50 });
     const at = (dir: string, ...args: string[]) => ['--dir', dir, '--state-dir', state, ...args];
     try {
       const first = join(short, 'first');
@@ -172,7 +173,7 @@ describe('aas agent and aas start', () => {
     const short = realpathSync(mkdtempSync('/tmp/aas-cli-start-'));
     const state = join(short, 's');
     const helper = process.env.AAS_SANDBOX_HELPER ?? join(import.meta.dirname, '../../../target/release/sandbox-helper');
-    const host = await startHost({ stateDir: state, keyDir: join(short, 'k'), helper, requiresAas: '0.1.0', tickMs: 50 });
+    const host = await startHost({ stateDir: state, keyDir: join(short, 'k'), helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50 });
     try {
       const set = capture();
       mkdirSync(join(short, 'codex', 'bin'), { recursive: true });

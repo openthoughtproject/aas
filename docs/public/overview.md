@@ -2,7 +2,7 @@
 
 AAS lets coding agents work on your machine with exactly the authority you give them, and no more. You decide what a
 project's agents may read, write and reach; AAS holds them to it, asks you before anything outside it, and keeps a
-record you can check.
+record you can check. Routine work inside the grant runs without a passkey; authority always needs one.
 
 ## The parts
 [The parts of AAS](components.md) defines each of these, and the rest, in full.
@@ -21,8 +21,13 @@ record you can check.
   group renews itself for a while, then asks you.
 - Every action an agent takes through a tool needs a **single-use token** for exactly that call, issued by the
   Sentinel and good for about a minute.
+- Starting work you asked for, the agent's plan, judging a goal, ending a group and renewing one with no new tools are
+  **routine**: you decide them from the command line or the console, with no passkey, and the work stays within the
+  grant. The record says each was decided without a passkey, and through which channel. The command line cannot tell
+  you from another program in your account, so such a program could do routine work, and nothing more.
 - Anything outside a grant becomes a **request** to you (`aas feed`). You decide on the web page, and each decision
-  needs your passkey over exactly that request. Nothing else can approve on your behalf.
+  needs your passkey over exactly that request: a grant, a price, a library, a passkey, a tool call at observe, spending
+  past a budget, new tools for a group. Nothing else can approve these on your behalf.
 - You can **revoke** a contract at any time (`aas revoke`); every attempt under it stops. You can **stop** everything
   at once (`aas stop`).
 

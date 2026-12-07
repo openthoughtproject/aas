@@ -4,8 +4,9 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
 import { initProject, writeProject } from '@aas/library';
 import { addPasskey, open } from '@aas/store';
-import { custodyFor, rotateKeys, startHost } from '../src/index.js';
+import { custodyFor, rotateKeys, startHost, writeAgentSetup } from '../src/index.js';
 import { ask } from '../../../test/support/e2e.js';
+import { NO_MODE_FILE } from '../../../test/support/mode.js';
 
 const dir = realpathSync(mkdtempSync('/tmp/aas-rot-'));
 afterAll(() => {
@@ -24,7 +25,7 @@ describe('rotating the Sentinel\'s keys', () => {
   it('signs with new keys from then on, on every node, while everything the old ones signed still verifies', { timeout: 60_000 }, async () => {
     const state = join(dir, 'state');
     const keys = join(dir, 'keys');
-    const host = await startHost({ stateDir: state, keyDir: keys, helper, requiresAas: '0.1.0', tickMs: 50 });
+    const host = await startHost({ stateDir: state, keyDir: keys, helper, requiresAas: '0.1.0', modeFile: NO_MODE_FILE, tickMs: 50 });
     try {
       const project = join(dir, 'p');
       mkdirSync(join(project, 'src'), { recursive: true });
@@ -52,6 +53,10 @@ describe('rotating the Sentinel\'s keys', () => {
       // Within a quarter of a second, new work is signed with the new contract key; the old root grant still loads and
       // verifies under it.
       await new Promise((r) => setTimeout(r, 300));
+      // Its agent set up, in a folder of its own, so the work can be started.
+      mkdirSync(join(dir, 'agent', 'bin'), { recursive: true });
+      writeFileSync(join(dir, 'agent', 'bin', 'codex'), '#!/bin/sh\n', { mode: 0o755 });
+      writeAgentSetup(keys, 'codex', join(dir, 'agent', 'bin', 'codex'), 'https://api.example.com/v1', 'sk-never-seen');
       approve(svc.db, ((await ask(control, { id: '3', op: 'start', group: 'g' })) as { data: { request: string } }).data.request);
       await until(() => svc.db.prepare("SELECT 1 FROM contracts WHERE kind = 'supervision'").get() !== undefined);
       expect(keyOf('supervision')).toBe(rotated.data.rotated.find((r) => r.key === 'contract')?.current);

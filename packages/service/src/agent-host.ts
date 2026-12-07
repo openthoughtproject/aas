@@ -4,7 +4,9 @@ import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { standardPaths } from '@aas/core';
+import type { Json } from '@aas/core';
 import { LocalHands, serveHands } from '@aas/sentinel';
+import { setupSteps } from './setup.js';
 
 /**
  * The agent host (docs/standard-mode-design.md): AAS's hands in the human's account, for a Sentinel that runs in its
@@ -19,6 +21,8 @@ export type AgentHostOptions = {
   readonly dir: string;
   /** How long to wait before dialling again; a second by default. */
   readonly retryMs?: number;
+  /** The setup steps it does in the person's account (setup.ts); the person's own by default. */
+  readonly setup?: Readonly<Record<string, (a: { readonly [k: string]: unknown }) => unknown>>;
 };
 
 export type AgentHost = {
@@ -31,6 +35,8 @@ export function startAgentHost(o: AgentHostOptions): AgentHost {
   const hands = new LocalHands({ helper: o.helper, dir: o.dir });
   // What it launched for any node: the only groups any node may ask it to stop.
   const started = new Set<number>();
+  // Setup from the console, done here because only this account can see the person's agents and folders.
+  const setup = (o.setup ?? setupSteps(homedir(), process.env)) as Readonly<Record<string, (a: { readonly [k: string]: Json }) => Json>>;
   let closed = false;
   // Each node's socket, while dialling or connected.
   const links = new Map<string, { socket: Socket; up: boolean }>();
@@ -40,7 +46,7 @@ export function startAgentHost(o: AgentHostOptions): AgentHost {
     links.set(path, link);
     s.on('connect', () => {
       link.up = true;
-      serveHands(s, hands, started);
+      serveHands(s, hands, started, setup);
     });
     // A path is dialled again only once its last connection has closed.
     s.on('close', () => links.delete(path));

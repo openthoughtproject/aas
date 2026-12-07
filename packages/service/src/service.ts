@@ -19,7 +19,8 @@ import { requestStart } from './start.js';
 import type { AgentSetup } from './work.js';
 import { Work, readAgentSetup } from './work.js';
 import type { AgentAdapter, Transport } from '@aas/harness';
-import { endGroup, PROJECT_MIGRATIONS, passkeys, pendingRequests, priceOf, addRequest, audited, checkpoint, ensureKeyDirectory, fileCustody, migrate, readKey, open, projectAnchor, projectRevocations, recordAnchor, sharePasskeys, recordRevocation, verifyAudit, writeKey, readPublicKey, syncKeyDirectory, writePublicKey } from '@aas/store';
+import type { Channel } from '@aas/store';
+import { decideAsPerson, endGroup, PROJECT_MIGRATIONS, passkeys, pendingRequests, priceOf, addRequest, audited, checkpoint, ensureKeyDirectory, fileCustody, migrate, readKey, open, projectAnchor, projectRevocations, recordAnchor, sharePasskeys, recordRevocation, verifyAudit, writeKey, readPublicKey, syncKeyDirectory, writePublicKey } from '@aas/store';
 
 /**
  * The running service for one project (implementation plan Phase 8, milestone 1): it opens the project
@@ -63,7 +64,7 @@ export type ServiceOptions = {
   readonly adapters?: Readonly<Record<string, AgentAdapter>>;
 };
 
-export type Service = { readonly sentinel: Sentinel; readonly db: DatabaseSync; readonly living: LivingLibrary; readonly control: string; readonly consoleData: () => Json; readonly consoleAct: (op: 'start' | 'stop-group', args: { readonly [k: string]: Json }) => Json; readonly consoleLibrary: (op: 'prep' | 'challenge' | 'publish', args: { readonly [k: string]: Json }, origin: string) => Json; readonly consoleDiff: (attempt: string, path: string) => Json; close(): Promise<void> };
+export type Service = { readonly sentinel: Sentinel; readonly db: DatabaseSync; readonly living: LivingLibrary; readonly control: string; readonly consoleData: () => Json; readonly consoleAct: (op: ConsoleAct, args: { readonly [k: string]: Json }) => Json; readonly consoleLibrary: (op: 'prep' | 'challenge' | 'publish', args: { readonly [k: string]: Json }, origin: string) => Json; readonly consoleDiff: (attempt: string, path: string) => Json; close(): Promise<void> };
 
 /**
  * The Sentinel's keys, one for each purpose (contract, token, audit, decision, interface, library), each made on first
@@ -171,6 +172,9 @@ export function rotateKeys(keyDir: string, now: () => number = Date.now): { read
   return out;
 }
 
+/** What the console may do in a project: start work, answer a routine request, or stop a group. */
+export type ConsoleAct = 'start' | 'answer' | 'stop-group';
+
 export async function startService(o: ServiceOptions): Promise<Service> {
   // In Standard mode (state in the Sentinel's folder, hands the agent host's) the Sentinel cannot enter the project
   // folder: it reads aas.yaml and writes the living file through the agent host, and keeps a copy refreshed each round.
@@ -203,6 +207,66 @@ export async function startService(o: ServiceOptions): Promise<Service> {
     }
   }
   const installOptions = { db, custody, projectRoot: root, now };
+  // Routine work needs no passkey (founder ruling, 2026-12-04): the person's decision is recorded at once, on the
+  // leader, with the channel it came through. The channel is the entry point's: the control socket is the command
+  // line's, the console's own path says console; nothing in a request can claim either.
+  const decide = (id: string, decision: 'approve' | 'deny', channel: Channel): void => {
+    sentinel.leaderWrite(() => {
+      decideAsPerson(db, { request: id, decision, channel, at: now() });
+    });
+  };
+  // A group from aas.yaml, or a goal for the agent to plan (decision log §73). With the project's grant and the model's
+  // price in place it starts at once, as yours. A first start brings what it needs onto one page (decision log §84):
+  // the grant, if there is none, and the model's price from this release's list, if none is approved; you approve
+  // them all, the start with them, with one passkey.
+  const start = (r: { readonly [k: string]: Json }, channel: Channel): Json => {
+    const p = currentProject();
+    // Work its agent could not do is refused here, with the fix, rather than started and failed at every attempt.
+    if (p.agent !== undefined && (o.agent ?? ((name: string) => readAgentSetup(o.keyDir, name)))(p.agent.name) === undefined) {
+      throw new AasFailure('usage.invalid_argument', `The agent ${p.agent.name} is not set up on this machine: connect it in the console’s setup (aas open), then start the work again.`, { agent: p.agent.name });
+    }
+    const needed: string[] = [];
+    if (db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() === undefined) needed.push(requestGrant(db, p, root, now));
+    const model = p.agent?.model;
+    if (model !== undefined && priceOf(db, model) === undefined) {
+      const asked = pendingRequests(db).find((x) => (x.subject as { ask?: string; model?: string }).ask === 'price' && (x.subject as { model?: string }).model === model);
+      const listed = PRICE_LIST[model];
+      if (asked !== undefined) needed.push(asked.id);
+      else if (listed !== undefined) needed.push(requestPrice(db, p, { model, input: listed.input, output: listed.output, cacheWrite: listed.cacheWrite, cacheRead: listed.cacheRead, listed: PRICE_LIST_DATE }, now).request);
+      else throw new AasFailure('usage.invalid_argument', `No price is approved for ${model}, and this release's price list does not have it: approve one first with aas price ${model} --input "…" --output "…".`, { model });
+    }
+    const started = requestStart(db, p, r.group, now, { ...(r.hours === undefined ? {} : { hours: r.hours }), ...(r.budget === undefined ? {} : { budget: r.budget }) });
+    if (needed.length > 0) return { ...started, requests: [...needed, started.request], started: false };
+    decide(started.request, 'approve', channel);
+    return { ...started, requests: [started.request], started: true };
+  };
+  // Renewing or ending a group: ending only takes authority away, and a renewal with no new tools keeps the grants the
+  // group has, so either is decided at once. A renewal that adds tools changes what the group may run: that is put to
+  // you to approve with your passkey.
+  const aboutGroup = (r: { readonly [k: string]: Json }, ask: 'renew' | 'end', channel: Channel): Json => {
+    const id = askAboutGroup(db, project.id, r.group, ask, now, r.tools);
+    if (ask === 'renew' && Array.isArray(r.tools) && r.tools.length > 0) return { request: id, group: r.group ?? null, decided: false };
+    decide(id, 'approve', channel);
+    return { request: id, group: r.group ?? null, decided: true };
+  };
+  // A routine request answered by the person (a goal's judgement, the agent's plan in an observe project): named whole
+  // or by the start of its id. Only routine requests can be answered so; the database refuses any other.
+  const answer = (r: { readonly [k: string]: Json }, channel: Channel): Json => {
+    const decision = r.decision === 'approve' || r.decision === 'deny' ? r.decision : undefined;
+    if (typeof r.request !== 'string' || r.request === '' || decision === undefined) throw new AasFailure('usage.invalid_argument', 'Name the request, and approve or deny it.', {});
+    const named = r.request;
+    const waiting = pendingRequests(db);
+    // A start of an id must be long enough to mean one request the person has seen, never just its kind ("judge").
+    if (!waiting.some((x) => x.id === named) && named.length < 12) throw new AasFailure('usage.invalid_argument', 'Give the request’s id, or at least its first 12 characters (aas feed lists them).', { request: named });
+    const matches = waiting.some((x) => x.id === named) ? waiting.filter((x) => x.id === named) : waiting.filter((x) => x.id.startsWith(named));
+    const [found] = matches;
+    if (found === undefined) throw new AasFailure('usage.invalid_argument', `Nothing waiting starts with ${named}.`, { request: named });
+    if (matches.length > 1) throw new AasFailure('usage.invalid_argument', `More than one request starts with ${named}: give more of its id.`, { request: named });
+    // aas judge answers only a goal's judgement, so a plan or a start is never answered as one by mistake.
+    if (r.ask !== undefined && (found.subject as { ask?: Json }).ask !== r.ask) throw new AasFailure('usage.invalid_argument', `${found.id} is not a goal waiting for your judgement: aas judge lists them.`, { request: found.id });
+    decide(found.id, decision, channel);
+    return { request: found.id, decided: decision };
+  };
   const ops = {
     // A library file to install: verified and shown now, installed once you approve it (invariant 13).
     install: (r: { readonly [k: string]: Json }): Json => {
@@ -216,24 +280,9 @@ export async function startService(o: ServiceOptions): Promise<Service> {
     grant: (): Json => ({ request: requestGrant(db, currentProject(), root, now) }),
     // A model's price, put to the human; spend on the model is counted at it once approved (§80).
     price: (r: { readonly [k: string]: Json }): Json => requestPrice(db, currentProject(), r, now),
-    // A group from aas.yaml, put to you to start (decision log §73); it runs once you approve it with your passkey.
-    // A first start brings what it needs onto the same page (decision log §84): the project's grant, if there is none,
-    // and the model's price from this release's list, if none is approved; you approve them all with one passkey.
-    start: (r: { readonly [k: string]: Json }): Json => {
-      const p = currentProject();
-      const needed: string[] = [];
-      if (db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() === undefined) needed.push(requestGrant(db, p, root, now));
-      const model = p.agent?.model;
-      if (model !== undefined && priceOf(db, model) === undefined) {
-        const asked = pendingRequests(db).find((x) => (x.subject as { ask?: string; model?: string }).ask === 'price' && (x.subject as { model?: string }).model === model);
-        const listed = PRICE_LIST[model];
-        if (asked !== undefined) needed.push(asked.id);
-        else if (listed !== undefined) needed.push(requestPrice(db, p, { model, input: listed.input, output: listed.output, cacheWrite: listed.cacheWrite, cacheRead: listed.cacheRead, listed: PRICE_LIST_DATE }, now).request);
-        else throw new AasFailure('usage.invalid_argument', `No price is approved for ${model}, and this release's price list does not have it: approve one first with aas price ${model} --input "…" --output "…".`, { model });
-      }
-      const started = requestStart(db, p, r.group, now, { ...(r.hours === undefined ? {} : { hours: r.hours }), ...(r.budget === undefined ? {} : { budget: r.budget }) });
-      return { ...started, requests: [...needed, started.request] };
-    },
+    // Starting work from the command line (start above).
+    start: (r: { readonly [k: string]: Json }): Json => start(r, 'cli'),
+    answer: (r: { readonly [k: string]: Json }): Json => answer(r, 'cli'),
     // The goals waiting for your judgement, each with Laya's second opinion on the same work, if it gave one (as a
     // whole percent: replies carry only integers).
     judge: (): Json => ({ waiting: pendingRequests(db).filter((r) => (r.subject as { ask?: string }).ask === 'judge').map((r) => {
@@ -257,9 +306,9 @@ export async function startService(o: ServiceOptions): Promise<Service> {
     // Everything the console shows for this project, read only (docs/console-plan.md).
     'console-data': (): Json => consoleProject(db, currentProject()) as unknown as Json,
     groups: (): Json => ({ groups: db.prepare("SELECT id, parent, completion, state, deadline, lease_expires_at AS lease FROM task_groups ORDER BY id").all() as unknown as Json }),
-    // Asking to renew or end a group: a request you decide with your passkey, acted on by the group runtime.
-    renew: (r: { readonly [k: string]: Json }): Json => ({ request: askAboutGroup(db, project.id, r.group, 'renew', now, r.tools) }),
-    end: (r: { readonly [k: string]: Json }): Json => ({ request: askAboutGroup(db, project.id, r.group, 'end', now, r.tools) }),
+    // Renewing or ending a group (aboutGroup above), acted on by the group runtime.
+    renew: (r: { readonly [k: string]: Json }): Json => aboutGroup(r, 'renew', 'cli'),
+    end: (r: { readonly [k: string]: Json }): Json => aboutGroup(r, 'end', 'cli'),
     doctor: (): Json => ({
       project: project.name, autonomy: project.autonomy, isolation: o.isolation ?? 'basic', engine: sentinel.engine?.build ?? null, helper: existsSync(o.helper),
       rootGrant: db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() !== undefined, libraryFile: existsSync(living.path),
@@ -385,7 +434,10 @@ export async function startService(o: ServiceOptions): Promise<Service> {
     const { path, personal } = sentinel.leaderWrite(() => publishWithPasskey({ db, custody, now }, living.path, version, a, origin));
     return { path, personal: personal as unknown as Json };
   };
-  return { sentinel, db, living, control, consoleData: () => consoleProject(db, currentProject()) as unknown as Json, consoleAct: (op, args) => ops[op](args), consoleLibrary, consoleDiff: (attempt, path) => consoleDiff(db, attempt, path), close };
+  // The console's own path, on the leader as the control socket's is: what it starts or answers is recorded as through
+  // the console.
+  const consoleAct = (op: ConsoleAct, args: { readonly [k: string]: Json }): Json => sentinel.leaderWrite(() => (op === 'start' ? start(args, 'console') : op === 'answer' ? answer(args, 'console') : ops['stop-group'](args)));
+  return { sentinel, db, living, control, consoleData: () => consoleProject(db, currentProject()) as unknown as Json, consoleAct, consoleLibrary, consoleDiff: (attempt, path) => consoleDiff(db, attempt, path), close };
 }
 
 /**
@@ -415,9 +467,9 @@ const textOf = (v: Json | undefined): string => {
 };
 
 /**
- * A request to renew or end a standing group, for you to decide (the group runtime acts on your decision). A renewal
- * may also let the group use tools (an installed library's, say): renewal is the one moment its grants change
- * (§26). Each is pinned by its content hash now, so what you approve is exactly the code the group may run.
+ * A request to renew or end a group (the group runtime acts on the decision). A renewal may also let the group use
+ * tools (an installed library's, say): renewal is the one moment its grants change (§26). Each is pinned by its content
+ * hash now, so what you approve with your passkey is exactly the code the group may run.
  */
 function askAboutGroup(db: DatabaseSync, projectId: string, group: Json | undefined, ask: 'renew' | 'end', now: () => Timestamp, tools: Json | undefined = []): string {
   if (typeof group !== 'string' || db.prepare("SELECT 1 FROM task_groups WHERE id = ? AND state NOT IN ('succeeded','failed','ended','reaped')").get(group) === undefined) throw new AasFailure('usage.invalid_argument', 'There is no such group still going.', {});

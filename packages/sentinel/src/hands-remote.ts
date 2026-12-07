@@ -191,6 +191,14 @@ export class RemoteHands implements Hands {
     }
   }
 
+  /**
+   * A setup step done in the person's account (the service's setup.ts, POST /setup): finding agents, checking an
+   * agent's executable, listing folders, making a project. Only `setup.` operations the agent host offers.
+   */
+  setup(step: 'detect' | 'binary' | 'folders' | 'project', args: Record<string, Json> = {}): Promise<Json> {
+    return this.call(`setup.${step}`, args);
+  }
+
   private call(op: string, args: Record<string, unknown>): Promise<Json> {
     if (!this.connected) return Promise.reject(new AasFailure('unavailable.sentinel', 'No agent host is connected, so nothing can run in your account.', {}));
     const id = this.nextCall++;
@@ -304,7 +312,7 @@ const text = (v: Json | undefined): string => (typeof v === 'string' ? v : '');
  * `started` holds the process groups this side launched, shared by every node's connection: a node may stop only
  * those, never an arbitrary group in the human's account (Phase 10 hardening; Phase 9 review, open 4).
  */
-export function serveHands(socket: Socket, hands: Hands, started: Set<number> = new Set<number>()): void {
+export function serveHands(socket: Socket, hands: Hands, started: Set<number> = new Set<number>(), setup: Readonly<Record<string, (a: Obj) => Promise<Json> | Json>> = {}): void {
   const procs = new Map<number, ChildProcess>();
   const reply = (id: Json | undefined, result: Promise<Json>): void => {
     result.then((data) => {
@@ -374,6 +382,8 @@ export function serveHands(socket: Socket, hands: Hands, started: Set<number> = 
       await hands.writeFile(text(a.path), text(a.text));
       return null;
     },
+    // The setup steps the agent host does in the person's account, each named setup.<step>: never one of the above.
+    ...Object.fromEntries(Object.entries(setup).filter(([k]) => /^setup\.[a-z]+$/.test(k))),
   };
   frames(socket, (f) => {
     if (f.t === 'call') {

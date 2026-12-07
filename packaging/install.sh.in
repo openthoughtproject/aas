@@ -560,6 +560,59 @@ install_laya() {
   printf 'aas: the Laya bundle %s is in %s.\n' "$BUNDLE" "$MODELS/$BUNDLE"
 }
 
+# Sentinel processes an earlier version of this install left running (a node whose service was stopped could outlive
+# it, AAS 0.1.1 and 0.1.2): they would keep the cluster's lead from the version just installed. Only processes of
+# this install's other versions, by their path, and forced: such a node hangs on a polite stop. Never the version
+# just installed, never the agent host.
+stop_old_sentinels() {
+  [ -n "${VERSION:-}" ] && [ -d "$PREFIX/versions" ] || return 0
+  command -v pkill >/dev/null 2>&1 || return 0
+  for d in "$PREFIX"/versions/*/; do
+    [ -d "$d" ] || continue
+    v=$(basename "$d")
+    [ "$v" = "$VERSION" ] && continue
+    pkill -KILL -f "$PREFIX/versions/$v/node_modules/@aas/service/dist/bin.js" >/dev/null 2>&1 || true
+  done
+}
+
+# The console in the person's browser once the Sentinel answers, so setup goes on there and not in this terminal
+# (docs/console-design.md). Only for a person at a terminal: never for a script, a test, or AAS_NO_BROWSER. In
+# Standard mode this runs as root, which may reach the Sentinel; the browser is opened as the person who ran sudo.
+open_console() {
+  { [ -t 1 ] && [ -z "${AAS_NO_BROWSER:-}" ]; } || return 0
+  n=0 url=''
+  while [ "$n" -lt 30 ]; do
+    url=$("$PREFIX/current/bin/aas" open --json --no-open 2>/dev/null | sed -n 's/.*"url":"\(http:\/\/localhost:[0-9]*\/console?t=[A-Za-z0-9_-]*\)".*/\1/p')
+    [ -z "$url" ] || break
+    sleep 1
+    n=$((n + 1))
+  done
+  if [ -z "$url" ]; then
+    printf 'aas: the Sentinel did not answer yet. Run aas open to finish setting up in your browser.\n'
+    return 0
+  fi
+  opened=0
+  if [ "$STANDARD" = 1 ]; then
+    who=${SUDO_USER:-}
+    if [ -n "$who" ] && [ "$who" != root ]; then
+      case $OS in
+        darwin) launchctl asuser "$(id -u "$who")" sudo -u "$who" /usr/bin/open "$url" >/dev/null 2>&1 && opened=1 ;;
+        *) command -v xdg-open >/dev/null 2>&1 && sudo -u "$who" env DISPLAY="${DISPLAY:-}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" XDG_RUNTIME_DIR="/run/user/$(id -u "$who")" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$who")/bus" xdg-open "$url" >/dev/null 2>&1 && opened=1 ;;
+      esac
+    fi
+  else
+    case $OS in
+      darwin) /usr/bin/open "$url" >/dev/null 2>&1 && opened=1 ;;
+      *) { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; } && command -v xdg-open >/dev/null 2>&1 && xdg-open "$url" >/dev/null 2>&1 && opened=1 ;;
+    esac
+  fi
+  if [ "$opened" = 1 ]; then
+    printf 'aas: AAS opened in your browser to finish setting up. If it did not, this link opens it (once, within five minutes):\n  %s\n' "$url"
+  else
+    printf 'aas: finish setting up in your browser. This link opens AAS (once, within five minutes):\n  %s\n' "$url"
+  fi
+}
+
 if [ -n "$ARCHIVE" ]; then install_archive; fi
 # In Standard mode the Sentinel's account and folders come first, so its models go where it owns them.
 if [ -n "$LAYA" ] && [ "$STANDARD" = 0 ]; then install_laya; fi
@@ -583,4 +636,9 @@ elif [ -n "$LAYA" ] && { [ -f "$PLIST" ] || [ -f "$UNIT" ]; }; then
   if [ -f "$PLIST" ]; then launchctl kickstart -k "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true; fi
   if [ -f "$UNIT" ]; then systemctl --user restart aas-sentinel.service >/dev/null 2>&1 || true; fi
   printf 'aas: the Sentinel was restarted to open it.\n'
+fi
+# Setup goes on in the console: opened for the person once a Sentinel is running for them, and no older one is.
+if [ "$STANDARD" = 1 ] || [ "$SERVICE" = 1 ]; then
+  stop_old_sentinels
+  open_console
 fi

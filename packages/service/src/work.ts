@@ -11,7 +11,7 @@ import { devicePaths, homeFolders, systemRoots } from '@aas/sandbox';
 import type { Sentinel } from '@aas/sentinel';
 import type { GroupPlan } from '@aas/sentinel';
 import { GATEWAY, Supervisor, groupPlan } from '@aas/sentinel';
-import { addRequest, approvedToAct, audited, currentRoot, endGroup, groupTasks, liveAttempt, loadContract, markHandled, request, together } from '@aas/store';
+import { addRequest, audited, currentRoot, decisionOn, endGroup, groupTasks, liveAttempt, loadContract, markHandled, request, together } from '@aas/store';
 
 /**
  * Work in the service (decision log §73): on the leader, every running group started from aas.yaml has its
@@ -33,17 +33,24 @@ const NAME = /^[a-z][a-z-]{0,31}$/;
  * An agent's setup on this machine, kept beside the Sentinel's keys (owner-only, out of every sandbox's reach), since
  * it holds the provider's key. Set with `aas agent <name>`; the key is read from standard input, never an argument.
  */
-export function writeAgentSetup(keyDir: string, name: string, binary: string, baseUrl: string, key: string, guarded: readonly string[] = [], model?: string): { readonly installRoot: string } {
+export function writeAgentSetup(keyDir: string, name: string, binary: string, baseUrl: string, key: string, guarded: readonly string[] = [], model?: string, checked?: { readonly real: string; readonly runnable: boolean }): { readonly installRoot: string } {
   const adapter = Object.hasOwn(ADAPTERS, name) ? ADAPTERS[name] : undefined;
   if (!NAME.test(name) || adapter === undefined) throw new AasFailure('usage.invalid_argument', `AAS boxes ${Object.keys(ADAPTERS).join(', ')}.`, { agent: name });
+  // The executable as the account that runs agents sees it: in Standard mode the agent host checked it there
+  // (`checked`, setup.ts checkBinary), since the Sentinel's own account cannot look inside the person's home.
   let real: string;
-  try {
-    real = realpathSync(binary);
-  } catch {
-    throw new AasFailure('usage.invalid_argument', 'Give the agent\'s executable as an absolute path that exists.', {});
+  let runnable: boolean;
+  if (checked !== undefined) ({ real, runnable } = checked);
+  else {
+    try {
+      real = realpathSync(binary);
+    } catch {
+      throw new AasFailure('usage.invalid_argument', 'Give the agent\'s executable as an absolute path that exists.', {});
+    }
+    const st = statSync(real);
+    runnable = st.isFile() && (st.mode & 0o111) !== 0;
   }
-  const st = statSync(real);
-  if (!binary.startsWith('/') || !st.isFile() || (st.mode & 0o111) === 0) throw new AasFailure('usage.invalid_argument', 'Give the agent\'s executable as an absolute path to a file that can be run.', {});
+  if (!binary.startsWith('/') || !real.startsWith('/') || !runnable) throw new AasFailure('usage.invalid_argument', 'Give the agent\'s executable as an absolute path to a file that can be run.', {});
   // Its install folder is readable to the agent in its sandbox: never the home folder, the root, or a folder that
   // holds the Sentinel's keys or state.
   const installRoot = dirname(dirname(real));
@@ -227,7 +234,7 @@ export class Work {
 
   /**
    * A group planned from its goal (decision log §73): first the agent plans, reading the project and changing
-   * nothing; its plan is a proposal, put to the human unless the project is autonomous; then each task it proposed
+   * nothing; its plan is a proposal, put to the human only if the project is at observe; then each task it proposed
    * runs in turn, through the wall like any other.
    */
   private drivePlanned(group: string, supervisor: Supervisor, plan: GroupPlan): void {
@@ -266,8 +273,8 @@ export class Work {
   }
 
   /**
-   * The plan the agent wrote: put to the human, or (autonomous) taken as it is. A plan that breaks the limits is
-   * refused and planned once more, told why; a second refusal fails the group.
+   * The plan the agent wrote: taken as it is, or put to the person when the project is at observe. A plan that breaks
+   * the limits is refused and planned once more, told why; a second refusal fails the group.
    */
   private review(group: string, supervisor: Supervisor, planning: string, plan: GroupPlan, again: boolean): void {
     const at = this.o.now();
@@ -284,8 +291,14 @@ export class Work {
       }
       const root = loadContract(this.o.db, currentRoot(this.o.db), this.o.custody.verifyKeys('contract.award')).contract;
       const preset = (root as Extract<typeof root, { kind: 'root' }>).preset ?? 'supervised';
-      if (preset === 'autonomous') {
-        this.create(group, supervisor, proposed);
+      // The person started this work; its plan runs within the group they started, so it needs no second yes (founder
+      // ruling, 2026-12-04). Only an observe project, where the person sees each step, is asked. Taken whole or not
+      // at all, and recorded as taken with no passkey.
+      if (preset !== 'observe') {
+        together(this.o.db, () => {
+          audited(this.o.db, at, { event: 'plan.accepted', group, passkey: false }, () => undefined);
+          this.create(group, supervisor, proposed);
+        });
         return;
       }
       addRequest(this.o.db, {
@@ -296,13 +309,15 @@ export class Work {
       });
       return;
     }
-    if (approvedToAct(this.o.db, 'run plan').some((r) => r.id === id)) {
+    // Answered by the person, or approved with a passkey: either decides a plan.
+    const decided = decisionOn(this.o.db, id);
+    if (decided === 'approve' && this.o.db.prepare('SELECT 1 FROM handled_requests WHERE request = ?').get(id) === undefined) {
       // The plan is taken whole or not at all: never marked done with its tasks half made.
       together(this.o.db, () => {
         markHandled(this.o.db, id, at);
         this.create(group, supervisor, (asked.request.subject as unknown as { tasks: { id: string; purpose: string }[] }).tasks);
       });
-    } else if (this.o.db.prepare("SELECT 1 FROM approvals WHERE request = ? AND decision = 'deny'").get(id) !== undefined) {
+    } else if (decided === 'deny') {
       endGroup(this.o.db, group, 'ended', 'stopped_by_human', at);
     }
   }
@@ -418,7 +433,7 @@ export class Work {
     const adapter = this.o.adapters?.[agent.name] ?? (Object.hasOwn(ADAPTERS, agent.name) ? ADAPTERS[agent.name] : undefined);
     if (adapter === undefined) throw new Error(`AAS cannot box the agent ${agent.name}.`);
     const setup = this.o.agent(agent.name);
-    if (setup === undefined) throw new Error(`The agent ${agent.name} is not set up on this machine: aas agent ${agent.name} --binary <path> --url <provider>.`);
+    if (setup === undefined) throw new Error(`The agent ${agent.name} is not set up on this machine: connect it in the console’s setup (aas open), then start the work again.`);
     // Its temporary folder is made where it runs (the agent host's, in Standard mode), and recorded.
     const tmp = await this.o.sentinel.attemptTmp();
     this.o.sentinel.leaderWrite(() => {

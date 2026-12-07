@@ -33,14 +33,15 @@ everything your account can do. A mistake, or text in a repository that talks an
 your keys, your other projects or the network.
 
 AAS puts a boundary around that. An agent gets the folders, hosts and tools you granted, for as long as you granted
-them, and every step outside that comes to you for a decision. You approve with a passkey (Touch ID, or a security
-key), so nothing else on the machine can approve for you.
+them, and every step outside that comes to you for a decision. Routine work inside the grant needs no passkey: you
+start it, judge it and stop it from the command line or the console. Anything that gives authority, such as the grant
+itself, needs your passkey (Touch ID, or a security key), so nothing else on the machine can approve it for you.
 
 ## How it works
 
 ```
-   you ── aas (command line) ──┐
-   you ── web page (passkey) ──┤
+   you ── aas (command line) ──┐   routine work
+   you ── web page (passkey) ──┤   routine work; authority with the passkey
                                ▼
                          ┌───────────┐   signed contracts, tokens, the record
                          │ Sentinel  │   (keys never leave it)
@@ -95,11 +96,11 @@ curl -fsSL https://github.com/openthoughtproject/aas/releases/latest/download/in
 curl -fsSL https://github.com/openthoughtproject/aas/releases/latest/download/install.sh | sudo sh -s -- --standard
 ```
 
-Then open a new terminal and connect your agents (see [Connect your agents](#connect-your-agents)):
-
-```bash
-aas setup
-```
+When it finishes, AAS opens in your browser to finish setting up there, in three steps: connect your agents with
+their API keys, choose a project's folder, and register your passkey. Nothing else is needed in the terminal. If the
+page does not open (on a machine without a desktop, say), run `aas open` and follow the link it prints. In Standard
+mode, sign out of your computer and back in once: your account joins the `aas` group then, and AAS can run agents as
+you.
 
 The installer downloads the release for your machine and checks the release key's signature and every file before it
 changes anything. It refuses a download that is altered, incomplete, unsigned, built for another machine, or older
@@ -146,14 +147,12 @@ itself never sees it.
 | OpenCode | [opencode.ai](https://opencode.ai) | a key for any OpenAI-compatible provider |
 | Cursor (with limits) | [cursor.com/cli](https://cursor.com/cli) | a Cursor API key, from your Cursor dashboard |
 
-**The easy way.** Install Claude Code or Codex as usual, then run:
+**The easy way.** Install Claude Code or Codex as usual, then open setup in the console (it opens by itself after
+installing; later, **Finish setup** or **Machine and settings**, or `aas open`). It finds each agent where it is
+installed; paste its key and choose **Connect**. The key goes to the Sentinel and is never shown again.
 
-```bash
-aas setup
-```
-
-It finds each agent on your PATH and asks for its key. Paste it and press Enter; nothing is shown as you type. Press
-Enter alone to skip an agent. Run it again whenever you install another agent.
+**From the terminal**, `aas setup` does the same: it finds each agent on your PATH and asks for its key, with nothing
+shown as you type.
 
 **By hand**, for an agent installed somewhere else, OpenCode, Cursor, or to replace a key: give the agent's
 executable, its provider, and the model new projects should use, with the key on standard input (here from the
@@ -171,16 +170,17 @@ replaces the key. A project's agent and model are in its `aas.yaml` (`agent: { n
 change them there.
 
 ## Your first project
-In the project's folder:
+In the console's setup, choose **Add a project** and pick the folder in the folder browser. Or, in the project's
+folder:
 
 ```bash
 cd ~/work/novel
 aas init
 ```
 
-`aas init` writes `aas.yaml`, naming the project after its folder and the agent `aas setup` set up. On a machine with
-no passkey yet, it prints a link to register one (Touch ID, or a security key): one passkey serves every project on
-the machine. The starter permissions let agents read the project, write its `src` folder, and reach no network; edit
+Either writes `aas.yaml`, naming the project after its folder and the agent you connected. On a machine with no
+passkey yet, setup (or `aas init`) gives you a link to register one (Touch ID, or a security key): one passkey serves
+every project on the machine. The starter permissions let agents read the project, write its `src` folder, and reach no network; edit
 them before your first start if they are not what you want.
 
 ## Starting work
@@ -211,27 +211,39 @@ aas start tests
 ```
 
 **A goal**, as a sentence, lets the agent plan the work. It reads the project first, changing nothing, and proposes
-the tasks. You see the plan before anything runs, unless the project is autonomous:
+the tasks, which then run. In an observe project you see the plan first, and answer it with `aas answer`:
 
 ```bash
 aas start "Add tests for the parser" --hours 2 --budget "5.00 USD"
 ```
 
-Every start waits for your approval with your passkey. The first one in a project also asks for the project's grant
-(its permissions) and the model's price, all on one page with one Touch ID. The price comes from the list each release
-carries, dated; check it against your provider's. Spend is counted at the price you approve, and a model without one
-is not used: `aas price <model> --input "…" --output "…"` approves one the list does not have. Each task runs in turn as a boxed agent. A goal with a
-`check` is proven by running it; a goal without one is yours to judge (`aas judge` lists them, with Laya's opinion).
+A start needs no passkey: the work starts at once, within the project's grant, and you can stop it at any time. The
+first start in a project waits for the project's grant (its permissions) and the model's price, which you approve
+together, on one page with one Touch ID. The price comes from the list each release carries, dated; check it against
+your provider's. Spend is counted at the price you approve, and a model without one is not used: `aas price <model>
+--input "…" --output "…"` approves one the list does not have. Each task runs in turn as a boxed agent. A goal with a
+`check` is proven by running it; a goal without one is yours to judge (`aas judge` lists them, with Laya's opinion,
+and `aas judge <request> met` or `unmet` judges one).
+
+**What needs your passkey.** Routine work does not: a start you asked for, the agent's plan, judging a goal, ending a
+group, and renewing a group with no new tools. Authority does: the project's grant, a model's price, installing a
+library, adding or revoking a passkey, enrolling a signing key, loosening a guardrail, a tool call at observe,
+spending past a budget, a grant Laya flagged, renewing a group with new tools, and any start you did not ask for. The
+record says when a decision was made without a passkey, and through which channel: the console or the command line.
+The command line cannot tell you from another program running in your account, so such a program could do routine
+work through it, within the grant you approved, but nothing that needs the passkey.
 
 ## Everyday commands
 
 | To | Run |
 | --- | --- |
 | See what is waiting for you | `aas feed`, or `aas open` for the web page |
-| Decide what is waiting | `aas approve` (everything), or `aas approve <request>` (the start of an id is enough) |
-| Set up the machine's agents | `aas setup`, or `aas agent <name> --binary <path> --url <provider>` |
+| Approve what needs your passkey | `aas approve` (everything), or `aas approve <request>` (the start of an id is enough) |
+| Answer routine work, with no passkey | `aas answer <request> yes` or `no` (an observe project's plan, say) |
+| End or renew a group | `aas end <group>`, `aas renew <group>` (adding tools with `--tools` needs your passkey) |
+| Set up the machine's agents | Setup in the console (`aas open`), `aas setup`, or `aas agent <name> --binary <path> --url <provider>` |
 | Approve a model's price | `aas price <model> --input "…" --output "…"` |
-| See the goals waiting for your judgement | `aas judge` |
+| See the goals waiting for your judgement, and judge one | `aas judge`, `aas judge <request> met` or `unmet` |
 | See what is running | `aas status` |
 | Stop everything now | `aas stop` (then `aas resume`) |
 | Revoke a contract and everything under it | `aas revoke <contract> --reason "…"` |

@@ -103,8 +103,11 @@ describe('the hands at a distance', () => {
       },
     };
     const agent = await dial();
-    serveHands(agent, hands);
+    // Setup steps the agent host offers in the person's account; a name outside setup.* is never added or replaced.
+    serveHands(agent, hands, new Set<number>(), { 'setup.detect': () => ({ agents: ['claude-code'] }), readFile: () => 'replaced', 'setup.Bad': () => 'no' });
     await until(() => remote.connected);
+    expect(await remote.setup('detect')).toEqual({ agents: ['claude-code'] });
+    await expect(remote.setup('folders', { path: '/p' })).rejects.toThrow('does not do that');
     remote.baseline('p/a1', ['/p/src' as CanonicalPath]);
     expect(await remote.diskBytes(['/p'], 10)).toBe(7);
     expect(await remote.finish('p/a1', true, '/p' as CanonicalPath, '/p/.aas/q')).toEqual({ quarantined: ['/p/src/.git'], unmoved: [], created: true, scanFailed: false, review: [] });

@@ -1,12 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { ApprovalRecord, ApprovalRequest, Json, PasskeyCredential, Signature, Timestamp } from '@aas/core';
+import type { ApprovalRecord, ApprovalRequest, Decision, Json, PasskeyCredential, Signature, Timestamp } from '@aas/core';
 import { AasFailure, MAX_VIEW, canonicalise, cleanView, requestHashOf, strictParse } from '@aas/core';
 import { audited, together } from './tx.js';
 
 /**
  * Passkeys, approval requests and decisions (decision log §18). A request that repeats one still pending
  * is not added twice, and the number pending is capped, so a flood cannot bury a real item. Recording a
- * decision and raising the passkey's counter happen in one transaction.
+ * decision and raising the passkey's counter happen in one transaction. Routine work is decided by the person
+ * without a passkey (founder ruling, 2026-12-04): those decisions are kept apart, in `person_decisions`, so a row in
+ * `approvals` is always a passkey's proof.
  */
 
 /** The most requests that may wait at once, in all and from any one requester. */
@@ -59,10 +61,10 @@ export type GroupDecision =
   | { readonly id: string; readonly decided: 'approve' | 'deny'; readonly ask: 'judge'; readonly group: string; readonly goal: string; readonly work: string }
   | { readonly id: string; readonly decided: 'approve' | 'deny'; readonly ask: 'start'; readonly spec: Record<string, unknown> | null; readonly byHuman: boolean };
 
-/** The decided requests about groups not yet acted on, oldest first. */
+/** The decided requests about groups not yet acted on, oldest first: decided with a passkey or by the person. */
 export function groupDecisions(db: DatabaseSync): GroupDecision[] {
   const rows = db.prepare(`SELECT r.id, a.decision, json_extract(r.body, '$.subject') AS subject, json_extract(r.body, '$.requestedBy.human') AS byHuman
-    FROM approval_requests r JOIN approvals a ON a.request = r.id
+    FROM approval_requests r JOIN (SELECT request, decision FROM approvals UNION ALL SELECT request, decision FROM person_decisions) a ON a.request = r.id
     WHERE json_extract(r.body, '$.subject.ask') IN ('renew', 'end', 'judge', 'start') AND r.id NOT IN (SELECT request FROM handled_requests)
     ORDER BY r.requested_at, r.id`).all() as { id: string; decision: 'approve' | 'deny'; subject: string; byHuman: number | null }[];
   return rows.map((r) => {
@@ -101,7 +103,8 @@ export function addRequest(db: DatabaseSync, r: ApprovalRequest): string {
   if (cleanView(r.view) !== r.view || r.view.length >= MAX_VIEW || r.view.split('\n').length > MAX_VIEW_LINES) throw new AasFailure('usage.invalid_argument', 'A request\'s view must be cleaned, shorter than 8000 characters and at most 60 lines.', {});
   if (!SAFE_ID.test(r.id)) throw new AasFailure('usage.invalid_argument', 'A request id is plain letters, digits and . _ : -.', {});
   const hash = requestHashOf(r);
-  const pending = db.prepare('SELECT r.id, r.body FROM approval_requests r LEFT JOIN approvals a ON a.request = r.id LEFT JOIN approval_withdrawals w ON w.request = r.id WHERE a.request IS NULL AND w.request IS NULL').all() as { id: string; body: string }[];
+  const pending = db.prepare(`SELECT r.id, r.body FROM approval_requests r LEFT JOIN approvals a ON a.request = r.id LEFT JOIN person_decisions p ON p.request = r.id
+    LEFT JOIN approval_withdrawals w ON w.request = r.id WHERE a.request IS NULL AND p.request IS NULL AND w.request IS NULL`).all() as { id: string; body: string }[];
   const others = pending.map((p) => ({ id: p.id, request: strictParse(p.body) as unknown as ApprovalRequest }));
   const same = others.find((o) => canonicalise({ ...o.request, id: '', requestedAt: '' }) === canonicalise({ ...r, id: '', requestedAt: '' }));
   if (same !== undefined) return same.id;
@@ -116,15 +119,80 @@ export function addRequest(db: DatabaseSync, r: ApprovalRequest): string {
   return r.id;
 }
 
+/** A request, its hash, and whether it is settled: decided (with a passkey or by the person) or withdrawn. */
 export function request(db: DatabaseSync, id: string): { request: ApprovalRequest; hash: string; decided: boolean } | undefined {
-  const row = db.prepare('SELECT r.body, r.request_hash, coalesce(a.request, w.request) AS decided FROM approval_requests r LEFT JOIN approvals a ON a.request = r.id LEFT JOIN approval_withdrawals w ON w.request = r.id WHERE r.id = ?').get(id) as { body: string; request_hash: string; decided: string | null } | undefined;
+  const row = db.prepare(`SELECT r.body, r.request_hash, coalesce(a.request, p.request, w.request) AS decided FROM approval_requests r LEFT JOIN approvals a ON a.request = r.id
+    LEFT JOIN person_decisions p ON p.request = r.id LEFT JOIN approval_withdrawals w ON w.request = r.id WHERE r.id = ?`).get(id) as { body: string; request_hash: string; decided: string | null } | undefined;
   return row === undefined ? undefined : { request: strictParse(row.body) as unknown as ApprovalRequest, hash: row.request_hash, decided: row.decided !== null };
 }
 
 /** Pending requests, oldest first. */
 export function pendingRequests(db: DatabaseSync): ApprovalRequest[] {
-  const rows = db.prepare('SELECT r.body FROM approval_requests r LEFT JOIN approvals a ON a.request = r.id LEFT JOIN approval_withdrawals w ON w.request = r.id WHERE a.request IS NULL AND w.request IS NULL ORDER BY r.requested_at, r.id').all() as { body: string }[];
+  const rows = db.prepare(`SELECT r.body FROM approval_requests r LEFT JOIN approvals a ON a.request = r.id LEFT JOIN person_decisions p ON p.request = r.id
+    LEFT JOIN approval_withdrawals w ON w.request = r.id WHERE a.request IS NULL AND p.request IS NULL AND w.request IS NULL ORDER BY r.requested_at, r.id`).all() as { body: string }[];
   return rows.map((r) => strictParse(r.body) as unknown as ApprovalRequest);
+}
+
+/**
+ * Whether deciding a request needs the passkey. Everything does but routine work: a start the person asked for (and
+ * no one else), the agent's plan, a goal's judgement, ending a group, and a renewal that adds no tools. The database
+ * keeps the same list (migration 6), so a mistake here is still refused there.
+ */
+export function needsPasskey(r: ApprovalRequest): boolean {
+  const s: { readonly [k: string]: Json | undefined } = r.subject !== null && typeof r.subject === 'object' && !Array.isArray(r.subject) ? r.subject : {};
+  switch (s.ask) {
+    case 'run plan':
+    case 'judge':
+    case 'end':
+      return false;
+    case 'start':
+      return canonicalise(r.requestedBy) !== '{"human":true}';
+    case 'renew':
+      // One the Sentinel raised is raised because the group may not renew itself: authority (leases.ts autoRenewable).
+      return canonicalise(r.requestedBy) !== '{"human":true}' || (s.grants !== undefined && !(Array.isArray(s.grants) && s.grants.length === 0));
+    default:
+      return true;
+  }
+}
+
+/**
+ * Whether a pending request is decided on the passkey's page: it needs the passkey, or it is a start that cannot run
+ * yet, waiting for the project's grant or its model's price, which are approved with it on one page with one passkey
+ * (decision log §84). Answered alone first, such a start would only be refused.
+ */
+export function withPasskey(db: DatabaseSync, r: ApprovalRequest): boolean {
+  if (needsPasskey(r)) return true;
+  const s = r.subject as { ask?: Json; spec?: { agent?: { model?: Json } } };
+  if (s.ask !== 'start') return false;
+  if (db.prepare("SELECT 1 FROM contracts WHERE kind = 'root'").get() === undefined) return true;
+  const model = s.spec?.agent?.model;
+  return typeof model === 'string' && db.prepare('SELECT 1 FROM model_prices WHERE model = ?').get(model) === undefined;
+}
+
+/** Where a person's decision came in: the machine's console, or the control socket the command line uses. */
+export type Channel = 'console' | 'cli';
+
+/**
+ * Records the person's decision on a routine request, with no passkey, and its audit entry (which says so, and names
+ * the channel), together or not at all. A request that needs the passkey is refused here, and by the database; so is a
+ * start still waiting for the grant or the price, which is decided with them.
+ * The channel is the entry point's, never anything the request itself says.
+ */
+export function decideAsPerson(db: DatabaseSync, d: { readonly request: string; readonly decision: Decision; readonly channel: Channel; readonly at: Timestamp }): void {
+  const found = request(db, d.request);
+  if (found === undefined || found.decided) throw new AasFailure('conflict.version_mismatch', 'That request is no longer pending.', { requestId: d.request });
+  if (needsPasskey(found.request)) throw new AasFailure('needs_approval.human_required', `This needs your passkey: aas approve ${d.request}`, { requestId: d.request });
+  // A start that cannot run yet is approved with the grant and the price it waits for, never answered alone.
+  if (withPasskey(db, found.request)) throw new AasFailure('needs_approval.human_required', `This start needs the project's grant or its model's price first: approve them together with your passkey: aas approve ${d.request}`, { requestId: d.request });
+  audited(db, d.at, { event: 'approval.decided', request: d.request, requestHash: found.hash, decision: d.decision, passkey: false, channel: d.channel }, () => {
+    db.prepare('INSERT INTO person_decisions (request, request_hash, decision, channel, decided_at) VALUES (?, ?, ?, ?, ?)').run(d.request, found.hash, d.decision, d.channel, d.at);
+  });
+}
+
+/** The decision on a request, made with a passkey or by the person, if it has one. */
+export function decisionOn(db: DatabaseSync, id: string): Decision | undefined {
+  const row = db.prepare('SELECT decision FROM approvals WHERE request = ? UNION ALL SELECT decision FROM person_decisions WHERE request = ?').get(id, id) as { decision: Decision } | undefined;
+  return row?.decision;
 }
 
 /**

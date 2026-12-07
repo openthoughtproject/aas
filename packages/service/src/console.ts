@@ -1,30 +1,39 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { createServer } from 'node:http';
+import { extname, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Json, KeyCustody } from '@aas/core';
 import { AasFailure, describeError, diagnosticLine, toFailure } from '@aas/core';
-import { RP_ID, closeServer, listenLoopback, policy, readJson, send, sessionHeader } from '@aas/sentinel';
+import { RP_ID, closeServer, listenLoopback, readJson, send, sessionHeader } from '@aas/sentinel';
 
 /**
  * The console for the whole machine (aas docs/console-plan.md): one local page, served by the leading node of the
  * host, showing every project the Sentinel serves. It decides nothing itself: what it shows comes from each project's
- * Sentinel, and each project checks and records its own decisions. It follows the rules of every local page AAS
- * serves: loopback only, a one-time link into a session, one inline script and style under a nonce, requests to
- * itself only, no outside code, fonts or images. The session is never a cookie (browsers send localhost cookies to
- * every port): the link hands its id to the page in the URL's fragment, which no server sees; the page keeps it for
- * the tab and sends it in a header.
+ * Sentinel, and each project checks and records its own decisions, routine ones without a passkey and the rest with one.
+ * The page is the web app in packages/console, built to plain files (`app`). It follows the rules of every local page
+ * AAS serves: loopback only, a one-time link into a session, scripts, styles and fonts from itself alone (the one
+ * style element a library adds at run time carries this page's nonce), requests to itself only, nothing from outside.
+ * The session is never a cookie (browsers send localhost cookies to every port): the link hands its id to the page in
+ * the URL's fragment, which no server sees; the page keeps it for the tab and sends it in a header.
  */
 export type ConsoleOptions = {
   /** Everything the page shows, gathered from the projects and the machine when asked. */
   readonly data: () => Promise<Json>;
-  /** The page itself, given its nonce. */
-  readonly page: (nonce: string) => string;
+  /** The built console (packages/console's dist): the one beside this package unless told otherwise. */
+  readonly app?: string;
+  /** Setting the machine up (setup.ts): find agents, connect one, list folders, make a project, register a passkey. */
+  readonly setup?: (op: string, args: { readonly [k: string]: Json }) => Promise<Json>;
   /** A project's challenge for one decision on its pending requests (its Sentinel makes it). */
   readonly challenge?: (project: string, requestIds: readonly string[], decision: 'approve' | 'deny', shown?: readonly string[]) => Json;
   /** Passes a passkey's answer to the project, which checks it against `origin` and records the decision. */
   readonly decide?: (project: string, requestIds: readonly string[], body: Record<string, unknown>, origin: string) => Json;
-  /** Starts work in a project (its requests come back to be approved), or stops a group there. */
-  readonly act?: (project: string, op: 'start' | 'stop-group', args: Record<string, Json>) => Json;
+  /**
+   * Starts work in a project, answers a routine request there (no passkey: the project refuses any other), or stops a
+   * group there. The project records what it decides as through the console.
+   */
+  readonly act?: (project: string, op: 'start' | 'answer' | 'stop-group', args: Record<string, Json>) => Json;
   /** One file's text before and after an attempt, when the person opens its diff. */
   readonly diff?: (project: string, attempt: string, path: string) => Json;
   /** Shares a project's library: what it holds, the challenge for a release, and the release endorsed with a passkey. */
@@ -35,8 +44,22 @@ export type ConsoleOptions = {
 };
 
 const LINK_TTL_MS = 5 * 60_000;
-export const CONSOLE_SESSION_MS = 30 * 60_000;
+// A working day while the tab is open (the page asks for its data at least once a minute, even in the background);
+// ten minutes after it is closed. Setup can take a while (installing an agent, finding a key), so it outlives that.
+export const CONSOLE_SESSION_MS = 12 * 60 * 60_000;
 export const CONSOLE_IDLE_MS = 10 * 60_000;
+
+/** Where the built console is: beside this package, in the repository and in a release alike. */
+export const CONSOLE_APP = fileURLToPath(new URL('../../console/dist/', import.meta.url));
+
+/** The page's policy: its own scripts, styles, fonts and images, and the one run-time style element under its nonce. */
+export function appPolicy(nonce: string): string {
+  return `default-src 'none'; script-src 'self'; style-src 'self' 'nonce-${nonce}'; font-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'`;
+}
+
+const TYPES: Readonly<Record<string, string>> = {
+  '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon',
+};
 
 export class MachineConsole {
   private servers: (Server | undefined)[] = [];
@@ -91,6 +114,23 @@ export class MachineConsole {
     return had;
   }
 
+  /** The built page, its nonce given to the one run-time style element (packages/console src/main.tsx). */
+  private page(nonce: string): string {
+    const index = join(this.o.app ?? CONSOLE_APP, 'index.html');
+    if (!existsSync(index)) throw new AasFailure('unavailable.sentinel', 'The console is not built: run pnpm build.', {});
+    return readFileSync(index, 'utf8').replace('<head>', `<head>\n    <meta name="aas-nonce" content="${nonce}" />`);
+  }
+
+  /** A file of the built page, by its path under /console/: only a known kind, only inside the build, never above it. */
+  private asset(rel: string): string | undefined {
+    if (!/^[A-Za-z0-9._/-]{1,200}$/.test(rel) || rel.split('/').some((p) => p === '' || p === '.' || p === '..') || !Object.hasOwn(TYPES, extname(rel))) return undefined;
+    const root = this.o.app ?? CONSOLE_APP;
+    if (!existsSync(join(root, rel))) return undefined;
+    const real = realpathSync(join(root, rel));
+    const base = realpathSync(root);
+    return real.startsWith(base.endsWith(sep) ? base : `${base}${sep}`) && statSync(real).isFile() ? real : undefined;
+  }
+
   private signedIn(req: IncomingMessage): boolean {
     const s = this.session;
     if (s === undefined) return false;
@@ -115,11 +155,25 @@ export class MachineConsole {
       if (!this.signedIn(req)) throw new AasFailure('denied.presence_invalid', 'Open the console with aas open.', { signedOut: true });
       const body = await readJson(req);
       const project = typeof body.project === 'string' ? body.project : '';
+      // Setting the machine up: its steps take no project, and a key sent here goes only to the Sentinel's agent setup.
+      if (url.pathname === '/setup' && this.o.setup !== undefined) {
+        const op = typeof body.op === 'string' ? body.op : '';
+        const args = Object.fromEntries(Object.entries(body).filter(([k]) => k !== 'op')) as { readonly [k: string]: Json };
+        send(res, 200, 'application/json', JSON.stringify({ ok: true, data: await this.o.setup(op, args) }));
+        return;
+      }
       if ((url.pathname === '/start' || url.pathname === '/stop') && this.o.act !== undefined) {
         if (project === '') throw new AasFailure('usage.invalid_argument', 'Name the project.', {});
         const args = url.pathname === '/stop' ? { group: typeof body.group === 'string' ? body.group : '' }
           : { group: typeof body.group === 'string' ? body.group : '', ...(typeof body.hours === 'number' ? { hours: body.hours } : {}), ...(typeof body.budget === 'string' ? { budget: body.budget } : {}) };
         send(res, 200, 'application/json', JSON.stringify({ ok: true, data: this.o.act(project, url.pathname === '/stop' ? 'stop-group' : 'start', args) }));
+        return;
+      }
+      // A routine request answered without a passkey, under the same session and origin checks as a start.
+      if (url.pathname === '/answer' && this.o.act !== undefined) {
+        const decision = body.decision === 'approve' || body.decision === 'deny' ? body.decision : undefined;
+        if (project === '' || typeof body.request !== 'string' || decision === undefined) throw new AasFailure('usage.invalid_argument', 'Name the project, the request and the decision.', {});
+        send(res, 200, 'application/json', JSON.stringify({ ok: true, data: this.o.act(project, 'answer', { request: body.request, decision }) }));
         return;
       }
       if (url.pathname === '/diff' && this.o.diff !== undefined) {
@@ -173,7 +227,17 @@ export class MachineConsole {
     if (url.pathname === '/console') {
       // The page holds no data of its own: everything it shows comes from /data, which needs the session.
       const nonce = randomBytes(16).toString('base64url');
-      send(res, 200, 'text/html; charset=utf-8', this.o.page(nonce), { 'content-security-policy': policy(nonce) });
+      send(res, 200, 'text/html; charset=utf-8', this.page(nonce), { 'content-security-policy': appPolicy(nonce) });
+      return;
+    }
+    if (url.pathname.startsWith('/console/')) {
+      // The page's own files (scripts, styles, fonts, its icon): no data, so no session, like the page.
+      const file = this.asset(url.pathname.slice('/console/'.length));
+      if (file === undefined) {
+        send(res, 404, 'text/plain', 'Not found.');
+        return;
+      }
+      send(res, 200, TYPES[extname(file)] ?? 'application/octet-stream', readFileSync(file));
       return;
     }
     if (!this.signedIn(req)) throw new AasFailure('denied.presence_invalid', 'Open the console with aas open.', { signedOut: true });

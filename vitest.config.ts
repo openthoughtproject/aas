@@ -29,6 +29,8 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['packages/*/src/**/*.ts', 'scripts/**/*.mjs'],
+      // The console's browser-bound modules are proven by the browser test (scripts/check-coverage.mjs BROWSER_BOUND).
+      exclude: ['packages/console/src/lib/{api,data,actions,decide,setup}.ts', 'packages/console/src/hooks/**'],
       reporter: ['text', 'json-summary', 'json'],
       thresholds: {
         lines: 90, statements: 90, functions: 90, branches: 90,

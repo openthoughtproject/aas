@@ -11,6 +11,8 @@ orb -m "$MACHINE" sh -c "
   mkdir -p \"\$HOME/aas\"
   rsync -a --delete --exclude node_modules --exclude target --exclude dist --exclude coverage --exclude .git '$SRC/' \"\$HOME/aas/\"
   cd \"\$HOME/aas\"
+  # Built here from nothing each time: a build left from a source since removed would otherwise pass for current.
+  rm -rf packages/*/dist
   export COREPACK_ENABLE_DOWNLOAD_PROMPT=0 PATH=\"\$HOME/.cargo/bin:\$PATH\" AAS_PRIVATE_FIXTURES='$PRIVATE'
   # The real-agent tests run for each agent the VM has installed (docs/development.md).
   OC=\"\${AAS_OPENCODE_LINUX:-\$HOME/aas-spike/opencode/node_modules/opencode-linux-arm64/bin/opencode}\"

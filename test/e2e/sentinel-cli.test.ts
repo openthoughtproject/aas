@@ -8,6 +8,7 @@ import { Sentinel } from '@aas/sentinel';
 import { PROJECT_MIGRATIONS, addRequest, migrate, open } from '@aas/store';
 import { run } from '../../packages/cli/src/main.js';
 import { defaultStateDir } from '../../packages/cli/src/control.js';
+import { NO_MODE_FILE } from '../support/mode.ts';
 
 /** The `aas` commands against a real Sentinel over its real control socket. */
 
@@ -78,10 +79,10 @@ describe('aas against a running Sentinel', () => {
 
 describe('the default state directory', () => {
   it('follows AAS_STATE_DIR, then the platform', () => {
-    expect(defaultStateDir({ AAS_STATE_DIR: '/x' }, 'linux')).toBe('/x');
-    expect(defaultStateDir({ AAS_STATE_DIR: '' }, 'darwin')).toMatch(/Library\/Application Support\/AAS$/);
-    expect(defaultStateDir({ XDG_STATE_HOME: '/s' }, 'linux')).toBe('/s/aas');
-    expect(defaultStateDir({}, 'linux')).toMatch(/\.local\/state\/aas$/);
+    expect(defaultStateDir({ AAS_STATE_DIR: '/x' }, 'linux', NO_MODE_FILE)).toBe('/x');
+    expect(defaultStateDir({ AAS_STATE_DIR: '' }, 'darwin', NO_MODE_FILE)).toMatch(/Library\/Application Support\/AAS$/);
+    expect(defaultStateDir({ XDG_STATE_HOME: '/s' }, 'linux', NO_MODE_FILE)).toBe('/s/aas');
+    expect(defaultStateDir({}, 'linux', NO_MODE_FILE)).toMatch(/\.local\/state\/aas$/);
   });
 });
 
